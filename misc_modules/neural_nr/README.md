@@ -6,9 +6,46 @@ mirrors the parameters and behaviour of the SDR# plugin *Audio Neural Noise
 Reduction* with the *Communications* model, but uses the original open
 models published by Ceva.
 
-> Status: **phase 1 – skeleton.** UI, config, model discovery and
-> diagnostics work; audio is passed through unchanged. Inference follows in
-> phase 2.
+> Status: **phase 2a – benchmark.** UI, config, model discovery and
+> diagnostics work; audio is still passed through unchanged. The *Benchmark*
+> section runs the models on synthetic input to measure whether they run in
+> real time on the device. Audio integration follows once a default model is
+> chosen.
+
+## Inference runtime
+
+Inference uses **ONNX Runtime** (C API, single thread: `intra_op_num_threads = 1`,
+`inter_op_num_threads = 1`, sequential execution, no spinning).
+
+- **Android:** `libonnxruntime.so` comes from the Maven package
+  `com.microsoft.onnxruntime:onnxruntime-android:1.32.0` (see `android/app/build.gradle`)
+  and is packaged as `lib/<abi>/libonnxruntime.so` in the APK. It requires Android 7.0
+  (API 24), which is why the app's `minSdk` is 24. It adds about 36 MB (arm64) and 26 MB
+  (armeabi-v7a) of uncompressed native code.
+- **Desktop:** put `onnxruntime.dll` / `libonnxruntime.so` / `libonnxruntime.dylib`
+  (version 1.16 or newer; 1.32 recommended) into the SDR++ root folder or next to the
+  executable, or install it system-wide.
+
+The module does **not** link against ONNX Runtime; it loads the library at runtime. If
+loading fails (library missing, wrong ABI, too old), the module still loads and shows
+the exact error at the top of its panel.
+
+## Benchmark (phase 2a)
+
+*Benchmark* in the module panel:
+
+| Setting | Meaning |
+|---|---|
+| Model | one model or *All models* (run one after another) |
+| Input | white noise (about −26 dBFS) or digital silence, as STFT frames |
+| Length | 500 / 1000 / 3000 model frames (5 / 10 / 30 s of audio) |
+| Paced | on: one frame per hop (10 ms), as in real streaming, which is the realistic figure on phones because of CPU frequency scaling; off: frames back to back (pure compute) |
+
+Results per model: load time, spectrum bins *F* and state size, average / median /
+99th percentile / maximum time per frame, the same as % of the hop period (real time;
+the maximum must stay well below 100 %), and the number of frames slower than the hop.
+The first 50 frames are a warm-up and are not counted. *Copy results* puts a text summary
+on the clipboard.
 
 ## Where to get a model
 
@@ -77,6 +114,9 @@ degrades speech, so normally enable only one of them per radio.
 - **DPDFNet** (model architecture, weights, reference code): © Ceva, Apache License 2.0.
   See <https://github.com/ceva-ip/DPDFNet/blob/main/LICENSE>. When redistributing the
   model files, keep the Apache-2.0 license text and any NOTICE file shipped with them.
-- **ONNX Runtime** (inference engine, phase 2): © Microsoft, MIT License.
-  See <https://github.com/microsoft/onnxruntime/blob/main/LICENSE>.
+- **ONNX Runtime** (inference engine): © Microsoft, MIT License.
+  See <https://github.com/microsoft/onnxruntime/blob/main/LICENSE>. The C API headers
+  `src/onnxruntime_c_api.h`, `src/onnxruntime_ep_c_api.h` and `src/onnxruntime_error_code.h`
+  are vendored unmodified from `onnxruntime-android-1.32.0.aar` (Maven Central) and keep
+  their MIT copyright notice.
 - This module: same license as SDR++ (GPL-3.0).
