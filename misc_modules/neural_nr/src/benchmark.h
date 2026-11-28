@@ -28,6 +28,7 @@ namespace neural_nr {
         std::vector<ModelEntry> models;
         bool noiseInput = true;  // false = digital silence
         bool paced = true;
+        bool xnnpack = false;
         int frames = 1000;
     };
 
@@ -36,6 +37,7 @@ namespace neural_nr {
         std::string state;   // "queued", "loading", "running", "done", "error", "stopped"
         std::string error;
         std::string io;
+        std::string provider;
         double loadMs = 0;
         double periodMs = 10.0;
         int64_t freqBins = 0;
@@ -143,7 +145,7 @@ namespace neural_nr {
                 OrtModel model;
                 std::string err;
                 auto tl0 = clock::now();
-                if (!model.load(cfg.models[mi].path, err)) {
+                if (!model.load(cfg.models[mi].path, err, cfg.xnnpack)) {
                     r.state = "error";
                     r.error = err;
                     update(mi, r);
@@ -151,6 +153,7 @@ namespace neural_nr {
                 }
                 r.loadMs = std::chrono::duration<double, std::milli>(clock::now() - tl0).count();
                 r.io = model.ioSummary;
+                r.provider = model.provider;
                 r.freqBins = model.freqBins;
                 r.stateSize = model.stateSize;
 

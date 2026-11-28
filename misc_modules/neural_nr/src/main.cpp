@@ -24,8 +24,8 @@
 // Depth [dB]. Hooks into the radio module exactly like noise_reduction_logmmse
 // (RADIO_IFACE_CMD_*_AFCHAIN) and needs no core changes.
 //
-// Phase 1: UI, config, model discovery, diagnostics and chain wiring; audio
-// is passed through unchanged.
+// Audio path: see nnr_block.h (AF thread, dry delay, crossfade) and
+// nnr_engine.h (worker thread, resampling, STFT, DPDFNet, depth mix).
 
 ConfigManager config;
 
@@ -60,6 +60,7 @@ public:
     NeuralNRModule(std::string name) : name(name) {
         config.acquire();
         std::string dir = config.conf.contains("modelDir") ? config.conf["modelDir"].get<std::string>() : defaultModelDir();
+        if (config.conf.contains("useXnnpack") && config.conf["useXnnpack"].is_boolean()) { useXnnpack = config.conf["useXnnpack"].get<bool>(); }
         config.release();
         setDirBuffer(dir);
         rescanModels();
@@ -106,6 +107,8 @@ private:
         int depth = DEFAULT_DEPTH_DB;
         ModelState modelState = ModelState::NONE;
         std::string modelMessage;
+        std::string requestedPath;   // last model path handed to the engine
+        bool requestedXnnpack = false;
         uint64_t relinks = 0;       // times the watchdog had to re-link the block
     };
 
@@ -130,7 +133,7 @@ private:
         }
         config.release();
         st->depth = std::clamp(st->depth, 0, DEPTH_MAX_DB);
-        st->block->depthDb = (float)st->depth;
+        st->block->engine.depthDb = (float)st->depth;
 
         RadioState* raw = st.get();
         radios[radio] = std::move(st);
@@ -242,6 +245,7 @@ private:
             if (!st.model.empty()) { note = " (saved model '" + st.model + "' not found)"; }
             m = &models.front();
         }
+        std::string path;
         if (!m) {
             st.modelState = st.model.empty() ? ModelState::NONE : ModelState::NOT_FOUND;
             st.modelMessage = st.model.empty() ? "No model available" : ("Model '" + st.model + "' not found");
@@ -252,13 +256,23 @@ private:
                 st.modelState = ModelState::READY;
                 char sz[32];
                 std::snprintf(sz, sizeof(sz), "%.1f MB", (double)m->size / (1024.0 * 1024.0));
-                st.modelMessage = "'" + m->name + "' ONNX IR v" + std::to_string(chk.irVersion) + ", " + sz
-                                  + " - inference not implemented yet, passthrough" + note;
+                st.modelMessage = "'" + m->name + "' ONNX IR v" + std::to_string(chk.irVersion) + ", " + sz + note;
+                path = m->path;
             }
             else {
                 st.modelState = ModelState::INVALID;
                 st.modelMessage = "'" + m->name + "': " + chk.message;
             }
+        }
+
+        // Hand the model to the engine only when it actually changes, so a
+        // Rescan does not interrupt running NR. The engine loads it in the
+        // background; the block crossfades to the dry path meanwhile.
+        if (path != st.requestedPath || useXnnpack != st.requestedXnnpack) {
+            st.requestedPath = path;
+            st.requestedXnnpack = useXnnpack;
+            st.block->clearOverload();
+            st.block->engine.requestModel(path, useXnnpack);
         }
         updateActive(st);
         (void)radio;
@@ -270,7 +284,7 @@ private:
     }
 
     void updateActive(RadioState& st) {
-        st.block->active = st.enabled && st.modelState == ModelState::READY;
+        st.block->userEnabled = st.enabled && st.modelState == ModelState::READY;
     }
 
     void saveRadio(const std::string& radio, const RadioState& st) {
@@ -321,9 +335,23 @@ private:
             ImGui::Text("%d model(s) found", (int)models.size());
         }
 
+        std::lock_guard<std::recursive_mutex> lck(radiosMtx);
+
+        // Execution provider for NR and the benchmark. Changing it reloads the
+        // models in the background (NR crossfades to the dry path meanwhile).
+        if (ImGui::Checkbox(("Use XNNPACK backend##neural_nr_xnn_" + name).c_str(), &useXnnpack)) {
+            config.acquire();
+            config.conf["useXnnpack"] = useXnnpack;
+            config.release(true);
+            for (auto& [radio, st] : radios) { applyModel(radio, *st); }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("ONNX Runtime XNNPACK execution provider (single thread).\n"
+                              "Often faster on ARM; compare both in the Benchmark.");
+        }
+
         drawBenchmark(red, green);
 
-        std::lock_guard<std::recursive_mutex> lck(radiosMtx);
         if (radios.empty()) { ImGui::TextUnformatted("No radio instance"); }
         for (auto& [radio, st] : radios) {
             ImGui::Separator();
@@ -375,6 +403,7 @@ private:
             else { cfg.models.push_back(models[benchModel - 1]); }
             cfg.noiseInput = (benchInput == 0);
             cfg.paced = benchPaced;
+            cfg.xnnpack = useXnnpack;
             cfg.frames = lengthFrames[std::clamp(benchLength, 0, 2)];
             bench.start(cfg);
         }
@@ -397,14 +426,15 @@ private:
             }
             char line[512];
             std::snprintf(line, sizeof(line),
-                          "%s [%s]: load %.0f ms, F=%lld, state=%lld, %d/%d frames, frame avg %.0f / p50 %.0f / p99 %.0f / max %.0f us, "
+                          "%s [%s, %s]: load %.0f ms, F=%lld, state=%lld, %d/%d frames, frame avg %.0f / p50 %.0f / p99 %.0f / max %.0f us, "
                           "RT avg %.1f %% / max %.1f %% of %.1f ms, late %d%s%s",
-                          r.name.c_str(), r.state.c_str(), r.loadMs, (long long)r.freqBins, (long long)r.stateSize, r.framesDone,
+                          r.name.c_str(), r.state.c_str(), r.provider.c_str(), r.loadMs, (long long)r.freqBins, (long long)r.stateSize, r.framesDone,
                           r.framesTotal, r.avgUs, r.p50Us, r.p99Us, r.maxUs, r.rtAvgPct, r.rtMaxPct, r.periodMs, r.lateFrames,
                           err ? ", error: " : "", err ? r.error.c_str() : "");
             report += std::string(line) + "\n";
             if (r.state == "queued" || r.state == "loading" || err) { continue; }
 
+            ImGui::TextWrapped("Backend: %s", r.provider.c_str());
             ImGui::Text("Load: %.0f ms   F=%lld  state=%lld", r.loadMs, (long long)r.freqBins, (long long)r.stateSize);
             ImGui::Text("Frames: %d / %d", r.framesDone, r.framesTotal);
             ImGui::Text("Frame: avg %.0f us, p50 %.0f, p99 %.0f, max %.0f", r.avgUs, r.p50Us, r.p99Us, r.maxUs);
@@ -419,7 +449,7 @@ private:
         }
         if (!report.empty() && ImGui::Button(("Copy results" + id + "_copy").c_str())) {
             std::string header = neural_nr::OrtRuntime::get().status() + "\ninput=" + (benchInput == 0 ? "noise" : "silence")
-                                 + " paced=" + (benchPaced ? "yes" : "no") + "\n";
+                                 + " paced=" + (benchPaced ? "yes" : "no") + " xnnpack=" + (useXnnpack ? "yes" : "no") + "\n";
             ImGui::SetClipboardText((header + report).c_str());
         }
         ImGui::TreePop();
@@ -429,6 +459,8 @@ private:
         std::string id = "##neural_nr_" + name + "_" + radio;
 
         if (ImGui::Checkbox(("Enabled" + id + "_en").c_str(), &st.enabled)) {
+            // Re-enabling is the user's way to retry after an overload stop.
+            if (st.enabled) { st.block->clearOverload(); }
             updateActive(st);
             saveRadio(radio, st);
         }
@@ -455,7 +487,7 @@ private:
         ImGui::FillWidth();
         if (ImGui::SliderInt((id + "_depth").c_str(), &st.depth, 0, DEPTH_MAX_DB, "%d dB")) {
             st.depth = std::clamp(st.depth, 0, DEPTH_MAX_DB);
-            st.block->depthDb = (float)st.depth;
+            st.block->engine.depthDb = (float)st.depth;
             saveRadio(radio, st);
         }
 
@@ -464,13 +496,31 @@ private:
         ImGui::TextWrapped("Model bandwidth 4 kHz (8 kHz sample rate) - intended for voice.");
         ImGui::PopStyleColor();
 
-        // Status line
+        // Model file status, then engine (load / inference) status.
         ImVec4 col = (st.modelState == ModelState::READY) ? green : red;
         ImGui::PushStyleColor(ImGuiCol_Text, col);
         ImGui::TextWrapped("%s", st.modelMessage.c_str());
         ImGui::PopStyleColor();
+        auto es = st.block->engine.status();
+        ImGui::PushStyleColor(ImGuiCol_Text, es.ok ? green : (es.loading ? yellow : red));
+        ImGui::TextWrapped("%s", es.text.c_str());
+        ImGui::PopStyleColor();
         if (st.enabled && st.modelState != ModelState::READY) {
             ImGui::TextWrapped("NR is bypassed until a valid model is selected.");
+        }
+
+        // Overload protection: NR was switched to bypass by itself.
+        if (st.block->overloaded.load()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, red);
+            if (st.block->overloadReason.load() == neural_nr::NeuralNRBlock::OVERLOAD_UNDERRUNS) {
+                ImGui::TextWrapped("Model too slow for this device (audio could not keep up) - switched to bypass. "
+                                   "Try a lighter model (dpdfnet2) or XNNPACK, then re-enable.");
+            }
+            else {
+                ImGui::TextWrapped("Model too slow for this device (load above 95 %% of real time) - switched to bypass. "
+                                   "Try a lighter model (dpdfnet2) or XNNPACK, then re-enable.");
+            }
+            ImGui::PopStyleColor();
         }
 
         if (ImGui::TreeNode(("Diagnostics" + id + "_diag").c_str())) {
@@ -494,14 +544,19 @@ private:
         else {
             ImGui::Text("Chain: linked, audio %s", flowing ? "flowing" : "idle");
         }
-        ImGui::Text("State: %s (mix %.2f)", b.active.load() ? "active" : "bypass", b.mixLevel.load());
-        ImGui::Text("Rate: in %d Hz / model -", b.sampleRate.load());
-        ImGui::Text("Latency: %.1f ms", b.latencyMs.load());
-        ImGui::Text("Block: %d smp, %.0f us avg / %.0f us max", b.lastBlockSize.load(), b.procAvgUs.load(), b.procMaxUs.load());
-        ImGui::Text("Frame: %.0f us avg / %.0f us max", b.frameAvgUs.load(), b.frameMaxUs.load());
-        ImGui::Text("Load: %.1f %% of real time", b.loadPct.load());
-        ImGui::Text("Late blocks: %llu", (unsigned long long)b.lateBlocks.load());
-        ImGui::Text("Underruns: %llu  Overruns: %llu", (unsigned long long)b.underruns.load(), (unsigned long long)b.overruns.load());
+        auto& e = b.engine;
+        ImGui::Text("State: %s (mix %.2f)", neural_nr::NeuralNRBlock::stateName(b.state.load()), b.mixLevel.load());
+        ImGui::Text("Rate: in %d Hz / model %d Hz", b.configuredRate.load(), neural_nr::NeuralEngine::MODEL_RATE);
+        ImGui::Text("Latency: %.1f ms (dry and NR paths)", b.latencyMs.load());
+        ImGui::Text("Frame: %.0f us avg / %.0f us max (hop %.0f us)", e.frameAvgUs.load(), e.frameMaxUs.load(), neural_nr::NeuralEngine::HOP_US);
+        ImGui::PushStyleColor(ImGuiCol_Text, e.loadPct.load() < 90.0f ? ImGui::GetStyleColorVec4(ImGuiCol_Text) : red);
+        ImGui::Text("Load: %.1f %% of real time", e.loadPct.load());
+        ImGui::PopStyleColor();
+        ImGui::Text("Frames: %llu  late (> hop): %llu", (unsigned long long)e.frames.load(), (unsigned long long)e.lateFrames.load());
+        ImGui::Text("Underruns: %llu  Overruns: in %llu / out %llu", (unsigned long long)b.underruns.load(),
+                    (unsigned long long)b.inOverruns.load(), (unsigned long long)e.outOverruns.load());
+        ImGui::Text("AF block: %d smp, %.0f us avg / %.0f us max, late %llu", b.lastBlockSize.load(), b.procAvgUs.load(),
+                    b.procMaxUs.load(), (unsigned long long)b.lateBlocks.load());
         ImGui::Text("Blocks: %llu  Re-links: %llu", (unsigned long long)b.blockCount.load(), (unsigned long long)st.relinks);
     }
 
@@ -516,6 +571,7 @@ private:
     std::map<std::string, std::unique_ptr<RadioState>> radios;
 
     double sinceWatchdog = 0;
+    bool useXnnpack = false;
 
     neural_nr::Benchmark bench;
     int benchModel = 0;      // 0 = all models, otherwise index + 1

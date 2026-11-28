@@ -25,7 +25,10 @@ namespace neural_nr {
         ~OrtModel() { unload(); }
 
         // Loads and validates the model. On failure returns false with `err`.
-        bool load(const std::string& path, std::string& err) {
+        // With `xnnpack`, the XNNPACK execution provider (shipped in the
+        // Android ORT package) is tried first; if it cannot be added the
+        // session falls back to the default CPU provider (see `provider`).
+        bool load(const std::string& path, std::string& err, bool xnnpack = false) {
             unload();
             auto& rt = OrtRuntime::get();
             if (!rt.isLoaded()) {
@@ -45,8 +48,20 @@ namespace neural_nr {
                       && rt.check(api->SetInterOpNumThreads(opts, 1), err)
                       && rt.check(api->SetSessionExecutionMode(opts, ORT_SEQUENTIAL), err)
                       && rt.check(api->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL), err)
-                      && rt.check(api->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0"), err)
-                      && rt.check(api->CreateSessionFromArray(rt.env, bytes.data(), bytes.size(), opts, &session), err);
+                      && rt.check(api->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0"), err);
+            provider = "CPU";
+            if (ok && xnnpack) {
+                const char* keys[] = { "intra_op_num_threads" };
+                const char* vals[] = { "1" };
+                std::string xerr;
+                if (rt.check(api->SessionOptionsAppendExecutionProvider(opts, "XNNPACK", keys, vals, 1), xerr)) {
+                    provider = "XNNPACK";
+                }
+                else {
+                    provider = "CPU (XNNPACK unavailable: " + xerr + ")";
+                }
+            }
+            ok = ok && rt.check(api->CreateSessionFromArray(rt.env, bytes.data(), bytes.size(), opts, &session), err);
             api->ReleaseSessionOptions(opts);
             if (!ok) {
                 err = "CreateSession failed: " + err;
@@ -58,6 +73,7 @@ namespace neural_nr {
                 unload();
                 return false;
             }
+            buildInitState();
             resetState();
             return true;
         }
@@ -78,13 +94,18 @@ namespace neural_nr {
 
         bool isLoaded() const { return session != nullptr; }
 
-        // Zeroes the recurrent state (GRU hidden states, normalization EMAs).
-        // TODO(phase 2 integration): seed the normalization part from the
-        // erb_norm_init / spec_norm_init metadata as Ceva's reference does.
+        // Resets the recurrent state exactly like Ceva's reference
+        // (infer_dpdfnet_onnx.py, load_initial_state_from_metadata): all zeros,
+        // then erb_norm_init at [0, erb_norm_state_size) followed by
+        // spec_norm_init at [erb_norm_state_size, + spec_norm_state_size).
         void resetState() {
-            std::fill(stateIn.begin(), stateIn.end(), 0.0f);
             std::fill(stateOut.begin(), stateOut.end(), 0.0f);
+            std::copy(initState.begin(), initState.end(), stateIn.begin());
         }
+
+        // True if the normalisation init values were found in the metadata.
+        bool hasNormInit = false;
+        std::string provider;  // execution provider actually used
 
         // Input frame: freqBins x 2 floats (re, im). Output: same layout.
         float* specInput() { return specIn.data(); }
@@ -113,6 +134,37 @@ namespace neural_nr {
         }
 
     private:
+        // Comma-separated float list (Ceva's serialize_float_list format).
+        static std::vector<float> parseFloatList(const std::string& s) {
+            std::vector<float> v;
+            const char* p = s.c_str();
+            while (*p) {
+                char* end = nullptr;
+                float f = std::strtof(p, &end);
+                if (end == p) { break; }
+                v.push_back(f);
+                p = end;
+                while (*p == ',' || *p == ' ') { p++; }
+            }
+            return v;
+        }
+
+        void buildInitState() {
+            initState.assign((size_t)stateSize, 0.0f);
+            hasNormInit = false;
+            long long erbSize = std::atoll(meta("erb_norm_state_size", "0").c_str());
+            long long specSize = std::atoll(meta("spec_norm_state_size", "0").c_str());
+            std::vector<float> erbInit = parseFloatList(meta("erb_norm_init"));
+            std::vector<float> specInit = parseFloatList(meta("spec_norm_init"));
+            if (erbSize <= 0 || specSize <= 0 || (long long)erbInit.size() != erbSize
+                || (long long)specInit.size() != specSize || erbSize + specSize > stateSize) {
+                return; // keep zeros; reported via hasNormInit
+            }
+            std::copy(erbInit.begin(), erbInit.end(), initState.begin());
+            std::copy(specInit.begin(), specInit.end(), initState.begin() + erbSize);
+            hasNormInit = true;
+        }
+
         static bool readFile(const std::string& path, std::vector<char>& out, std::string& err) {
             FILE* f = std::fopen(path.c_str(), "rb");
             if (!f) {
@@ -280,7 +332,7 @@ namespace neural_nr {
         OrtValue* stateInVal = nullptr;
         OrtValue* specOutVal = nullptr;
         OrtValue* stateOutVal = nullptr;
-        std::vector<float> specIn, specOut, stateIn, stateOut;
+        std::vector<float> specIn, specOut, stateIn, stateOut, initState;
         std::string specInName, stateInName, specOutName, stateOutName;
     };
 
