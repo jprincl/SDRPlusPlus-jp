@@ -20,7 +20,9 @@ radio AF (stereo, sink rate, e.g. 48 kHz)
          → inverse STFT → resample to sink rate → mono, L = R ──────────┘
 ```
 
-- The network runs in its own worker thread; the audio thread never waits for it.
+- The network runs synchronously in the radio's audio (AF chain) thread, like every other
+  SDR++ DSP block. SDR++ delivers audio in bursts (for example right after a retune); the
+  audio sink's buffer absorbs them. Only model loading runs in a background thread.
 - **Depth** is the attenuation limit of Ceva's reference: `alpha = 10^(-Depth/20)`,
   `out = alpha · noisy[t−4] + (1 − alpha) · enhanced[t]`, in the STFT domain at 8 kHz.
 - **Bypass**: the block always stays in the radio's audio chain. When NR is off, the dry
@@ -29,23 +31,20 @@ radio AF (stereo, sink rate, e.g. 48 kHz)
   a warm-up (lookahead plus 8 frames).
 - **Model change** (or XNNPACK toggle): NR fades to the dry path, the new model loads in the
   background, then NR fades back in. Audio never stops.
-- **Latency** is constant (shown in *Diagnostics*), about 100–120 ms at 48 kHz: 50 ms of
-  STFT and model lookahead, plus buffering for the hand-off between the audio and worker threads.
+- **Latency** is constant (shown in *Diagnostics*), about 65 ms at 48 kHz: 50 ms of STFT and
+  model lookahead plus the resampler and hop lag.
 
-## Overload protection
+## When the device is too slow
 
-If the NR thread stalls for more than one audio block, NR resyncs by itself: it crossfades to
-the dry path, resets and fades back in (you briefly hear the unprocessed signal). If the
-device really cannot run the model in real time, NR switches itself to bypass and the panel
-shows a red message. Triggers: average frame time above 95 % of the 10 ms hop for 1.5 s (the
-first 20 frames after a reset are not counted), or 3 resyncs within 20 s. Re-enable NR (or pick
-another model) to try again.
+There is no automatic bypass. If the average time per model frame gets above 90 % of the
+10 ms hop, the panel shows a yellow warning; audio may then stutter, and you can switch to
+`dpdfnet2`, try XNNPACK or switch NR off.
 
 ## CPU scheduling on Android
 
 Android's energy-aware scheduler likes to keep a thread that works in short bursts on an
-efficiency core at ~80 % load, which leaves no headroom even on fast tablets. The NR worker
-(and the benchmark) therefore:
+efficiency core at ~80 % load. While NR is on, the radio's audio thread (which runs NR) and
+the benchmark thread therefore:
 
 - runs with audio priority (nice −16),
 - uses an ADPF performance hint session on Android 13+ (per-frame deadline 6 ms),
@@ -148,11 +147,12 @@ intended for voice (SSB, AM, NFM). Music and digital modes are not the target.
 
 Below the parameters the panel shows the model file status and the engine status (loaded
 model, backend, state size, whether the normalisation init values were found, load time,
-or the error). The *Diagnostics* tree shows: chain link state, NR state (bypass / resetting /
-warming up / active / fading out) and crossfade position, input and model sample rate,
-latency, time per model frame (average/maximum) and load in % of real time, late frames,
-buffer underruns and overruns, audio-thread block time and automatic chain re-links.
-*Reset stats* zeroes the counters.
+or the error). The *Diagnostics* tree shows: chain link state, NR state (bypass / warming up /
+active / fading out) and crossfade position, input and model sample rate, latency, time per
+model frame (average/maximum) and load in % of real time, late frames, audio block time and
+load (including inference), internal FIFO underruns (must stay 0), the CPU the audio thread
+runs on, the applied scheduling settings and automatic chain re-links. *Reset stats* zeroes
+the counters.
 
 In RAW mode the radio unlinks all audio post-processing blocks. The module
 re-links itself automatically once another mode is selected.
