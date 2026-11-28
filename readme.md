@@ -157,6 +157,44 @@ Note: Best suited for desktop or a larger tablet — a phone screen gets noticea
 
 ---------------------------------------------------------------------------
 
+## Neural Noise Reduction module (neural_nr)
+
+Neural-network noise reduction for voice (SSB, AM, NFM), modelled on the SDR# plugin *Audio Neural Noise Reduction* with its *Communications* model. It uses the open **DPDFNet** models by Ceva (Apache-2.0) and runs on Android and desktop. The audio is processed at 8 kHz (4 kHz bandwidth). Latency is about 65 ms, and switching it on or off crossfades without clicks.
+
+**What you need to do to use it:**
+
+1. **Download a model**, one or both files from the `onnx/` folder at <https://huggingface.co/Ceva-IP/DPDFNet>:
+   * `dpdfnet2_8khz.onnx`: lighter, runs in real time even on older phones and tablets.
+   * `dpdfnet8_8khz.onnx`: the same network as SDR# *Communications*, best quality, needs a faster CPU.
+
+   The models are not part of the app and have to be downloaded separately.
+2. **Put it into the model folder:**
+   * Android: `/storage/emulated/0/Download/sdrpp_models/`. Create the folder with any file manager. SDR++ needs the *All files access* permission (Android settings → Apps → SDR++ → Permissions).
+   * Linux: `~/.config/sdrpp-jp/neural_nr_models/` (AppImage: `~/.config/sdrpp-jp-appimage/neural_nr_models/`).
+   * Windows: `neural_nr_models` in the SDR++ root folder.
+3. **ONNX Runtime** (the inference engine):
+   * Android: already included in the APK, nothing to do. The app now requires Android 7.0 or newer.
+   * Linux .deb and AppImage: already bundled, nothing to do.
+   * Linux built from source without network access: install it from the distribution, e.g. Ubuntu 26.04: `sudo apt install libonnxruntime1.23`.
+   * Windows / macOS: install ONNX Runtime 1.16 or newer, or put `onnxruntime.dll` / `libonnxruntime.dylib` into the SDR++ root folder.
+4. **Activate it:** in *Module Manager* add an instance of `neural_nr`, if it is not there yet. Open its panel, press *Rescan models*, pick the *Model*, set *Depth* and tick *Enabled*.
+
+**Parameters** (the same as in SDR#):
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| Enabled | off | NR on/off for the radio |
+| Model | first model by name | which `.onnx` network is used |
+| Depth | 35 dB | maximum noise suppression: 0 dB = none, 100 dB = full network output |
+
+The panel also has *Use XNNPACK backend*, an alternative inference backend that is often faster on ARM. On Android there is also *Run NR on fast CPU cores* (default on). If a model is too heavy for the device, the panel shows a yellow load warning. Switch to `dpdfnet2` or turn NR off.
+
+The module is independent of `noise_reduction_logmmse`. Running both denoisers on the same radio at once usually makes speech worse, so enable only one of them.
+
+See [misc_modules/neural_nr/README.md](misc_modules/neural_nr/README.md) for details and licenses.
+
+---------------------------------------------------------------------------
+
 **Please do not report bugs in this fork to original author.**
 
 **Report bugs in this fork on this page, in ISSUES.** 
@@ -172,6 +210,7 @@ Thanks and due respect to:
 * Lee Salzman for the [enet](https://github.com/lsalzman/enet) UDP networking library used for QMX streaming.
 * Vojtech Bubnik (https://github.com/bubnikv/SDRPlusPlus-iak) for improvements original SDR++ (better UI for Android, frequency and band selector and many more)
 * F4JTV (https://github.com/F4JTV/SDRPlusPlus_SwissKnifeEdition) for FT8, WEFAX, SSTV and RTTY decoder modules 
+* Ceva (https://github.com/ceva-ip/DPDFNet) for the DPDFNet speech enhancement models (Apache-2.0) used by the Neural Noise Reduction module, and Microsoft for [ONNX Runtime](https://onnxruntime.ai) (MIT)
 
 ## Feedback
 

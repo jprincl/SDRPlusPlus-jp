@@ -382,6 +382,7 @@ int sdrpp_main(int argc, char* argv[]) {
     core::configManager.conf["modules"][modCount++] = "radio.so";
     core::configManager.conf["modules"][modCount++] = "radiosonde_decoder.so";
     core::configManager.conf["modules"][modCount++] = "ft8_decoder.so";
+    core::configManager.conf["modules"][modCount++] = "neural_nr.so";
     core::configManager.conf["modules"][modCount++] = "wefax_decoder.so";
     core::configManager.conf["modules"][modCount++] = "sstv_decoder.so";
     core::configManager.conf["modules"][modCount++] = "rtty_decoder.so";
