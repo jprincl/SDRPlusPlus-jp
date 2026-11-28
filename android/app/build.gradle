@@ -37,7 +37,8 @@ android {
     ndkVersion "29.0.14206865"
     defaultConfig {
         applicationId "org.jp.sdrpp"
-        minSdk 23
+        // 24: required by onnxruntime-android (manifest and native libs target API 24).
+        minSdk 24
         targetSdk 36
         versionCode appVersion.code
         versionName appVersion.name
@@ -151,6 +152,10 @@ dependencies {
     implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlin_version"
     implementation 'androidx.appcompat:appcompat:1.7.0'
     implementation 'com.google.oboe:oboe:1.10.0'
+    // Packages lib/<abi>/libonnxruntime.so for the neural_nr module, which
+    // dlopen()s it at runtime. Keep in sync with the vendored headers in
+    // misc_modules/neural_nr/src/onnxruntime_*.h.
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.32.0'
 }
 
 copyResources.dependsOn deleteTempAssets
