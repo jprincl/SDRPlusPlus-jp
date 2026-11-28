@@ -92,6 +92,7 @@ option(OPT_BUILD_FREQUENCY_MANAGER "Build the Frequency Manager module" ON)
 option(OPT_BUILD_FREQ_INFO "Build the Frequency Info module" ON)
 option(OPT_BUILD_IQ_EXPORTER "Build the IQ Exporter module" ON)
 option(OPT_BUILD_NOISE_REDUCTION_LOGMMSE "Build the LogMMSE/OMLSA noise reduction module" ON)
+option(OPT_BUILD_NEURAL_NR "Build the neural (DPDFNet) noise reduction module" ON)
 option(OPT_BUILD_RECORDER "Audio and baseband recorder" ON)
 option(OPT_BUILD_RIGCTL_CLIENT "Rigctl client to make SDR++ act as a panadapter" ON)
 option(OPT_BUILD_RIGCTL_SERVER "Rigctl backend for controlling SDR++ with software like gpredict" ON)
@@ -315,6 +316,7 @@ sdrpp_add_optional_modules(
     FREQ_INFO:misc_modules/freq_info
     IQ_EXPORTER:misc_modules/iq_exporter
     NOISE_REDUCTION_LOGMMSE:misc_modules/noise_reduction_logmmse
+    NEURAL_NR:misc_modules/neural_nr
     RECORDER:misc_modules/recorder
     RIGCTL_CLIENT:misc_modules/rigctl_client
     RIGCTL_SERVER:misc_modules/rigctl_server
