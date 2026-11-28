@@ -1,23 +1,23 @@
 #pragma once
-// Inference engine: one worker thread per radio that turns the mono audio
-// stream at the AF rate into denoised audio at the AF rate.
+// Inference engine for one radio. The signal processing runs synchronously in
+// the caller's thread (the radio's AF chain thread), like every other SDR++ DSP
+// block: audio arrives in bursts (e.g. after a retune) and an asynchronous
+// worker with a fixed buffer cannot absorb them, while the audio sink's buffer
+// downstream can. Only model loading runs in a background thread, so audio
+// never stops while a model loads.
 //
-//   AF rate --(in ring)--> resample to 8 kHz --> STFT (Vorbis 160 / hop 80)
-//   --> DPDFNet (streamed state) --> depth mix with the noisy frame aligned to
+//   mono at AF rate -> resample to 8 kHz -> STFT (Vorbis 160 / hop 80)
+//   -> DPDFNet (streamed state) -> depth mix with the noisy frame aligned to
 //   the model lookahead (STFT domain, exactly like Ceva's apply_attn_limit)
-//   --> iSTFT overlap-add --> resample to AF rate --(out ring)--> AF thread
+//   -> iSTFT overlap-add -> resample to AF rate -> output FIFO
 //
 // Index alignment (8 kHz domain): the STFT starts from a zero history, so
 // step t analyses x[80t-80, 80t+80) (= librosa centre framing). The network
 // returns frame t enhanced with a 4-hop advance (Ceva trims win_len*2 = 320
 // samples), and step t emits the overlap-added samples [80t-80, 80t). Hence
-// emitted sample i corresponds to input sample i - INDEX_DELAY_8K with
+// output sample i corresponds to input sample i - INDEX_DELAY_8K with
 // INDEX_DELAY_8K = 4*80 + 80 = 400 (50 ms). The resamplers are centred and add
-// no index delay, only processing lag.
-//
-// Threading: the AF thread is the producer of `in` and the consumer of `out`;
-// the worker is the other side of both. Control is via atomics; the AF thread
-// never blocks on the worker.
+// no index delay, only a bounded processing lag (see maxLagSamples()).
 
 #include "dsp_util.h"
 #include "ort_model.h"
@@ -44,49 +44,59 @@ namespace neural_nr {
         static constexpr int NOISY_OFFSET_FRAMES = 4;  // Ceva ATTN_LIMIT_NOISY_FRAME_OFFSET
         static constexpr int INDEX_DELAY_8K = NOISY_OFFSET_FRAMES * HOP + HOP;
         static constexpr double HOP_US = 1e6 * HOP / MODEL_RATE;
-
-        // Overload: sustained frame time above this share of the hop period.
-        static constexpr float OVERLOAD_LOAD = 0.95f;
-        static constexpr int OVERLOAD_FRAMES = 150;  // 1.5 s
-        // Frames after a reset / model load that are left out of the timing
-        // statistics: the first ORT runs are much slower (lazy init, caches).
+        // Frames after a reset / model load left out of the timing statistics:
+        // the first ORT runs are much slower (lazy init, caches).
         static constexpr int STATS_SKIP_FRAMES = 20;
-        // Per-frame deadline handed to Android ADPF: well below the 10 ms hop
-        // so the scheduler keeps headroom.
+        // Per-frame deadline handed to Android ADPF (well below the 10 ms hop).
         static constexpr int64_t ADPF_TARGET_NS = 6000000;
 
         NeuralEngine() {
-            in.init(1 << 17);
-            out.init(1 << 17);
             stft.init(NFFT);
-            worker = std::thread(&NeuralEngine::workerMain, this);
+            loader = std::thread(&NeuralEngine::loaderMain, this);
         }
 
         ~NeuralEngine() {
-            quit = true;
-            notify();
-            if (worker.joinable()) { worker.join(); }
+            {
+                std::lock_guard<std::mutex> lck(loadMtx);
+                quit = true;
+            }
+            loadCv.notify_one();
+            if (loader.joinable()) { loader.join(); }
+        }
+
+        // Upper bound of the processing lag (output count behind input count)
+        // in AF samples. The AF block prefills this many samples so its output
+        // FIFO can never run dry.
+        static int maxLagSamples(int afRate) {
+            double r = (double)afRate / MODEL_RATE;  // AF samples per 8 kHz sample
+            // Downsampler: waits for half a filter of input, plus one output step.
+            double down = std::ceil(FracResampler::halfLengthIn((double)afRate, MODEL_RATE)) + 2.0 + std::ceil(r);
+            // Up to HOP-1 samples at 8 kHz wait for a complete hop.
+            double hop = (double)(HOP - 1) * r;
+            // Upsampler: waits for half a filter of 8 kHz input.
+            double up = (std::ceil(FracResampler::halfLengthIn(MODEL_RATE, (double)afRate)) + 2.0) * r;
+            return (int)std::ceil(down + hop + up) + 16;
         }
 
         // ================= UI thread =================
 
-        // Requests a model (empty path = unload). Loading happens in the
-        // worker while the AF thread is not feeding, so audio never stops.
+        // Requests a model (empty path = unload). Loaded in the background; the
+        // AF thread adopts it while NR is off (bypass), so audio never stops.
         void requestModel(const std::string& path, bool xnnpack) {
             {
-                std::lock_guard<std::mutex> lck(reqMtx);
+                std::lock_guard<std::mutex> lck(loadMtx);
                 reqPath = path;
                 reqXnnpack = xnnpack;
+                reqGen++;
+                reqGenAtomic.store(reqGen);
             }
-            reqGen.fetch_add(1);
-            notify();
+            loadCv.notify_one();
         }
 
         struct Status {
             std::string text;
             bool ok = false;
             bool loading = false;
-            bool failed = false;
         };
 
         Status status() {
@@ -95,63 +105,116 @@ namespace neural_nr {
                 std::lock_guard<std::mutex> lck(statusMtx);
                 s.text = statusText;
             }
-            s.ok = modelOk.load() && !runFailed.load();
-            s.loading = loadedGen.load() != reqGen.load();
-            s.failed = !s.loading && !s.ok;
+            s.loading = loadedGenAtomic.load() != reqGenAtomic.load();
+            s.ok = !s.loading && loadOk.load() && !runFailed.load();
             return s;
         }
 
-        void clearOverload() {
-            overload = false;
-            highLoadFrames = 0;
-        }
-
-        // Android: pin the worker to the fastest cores (re-applied by the worker).
+        // Android: pin the processing thread to the fastest cores.
         void setFastCores(bool on) {
             fastCores = on;
             perfDirty = true;
-            notify();
         }
 
         ThreadPerf perf;  // describe()/cpu() are safe from the UI thread
 
         // ================= AF thread =================
 
-        // True when the requested model is loaded and usable.
-        bool ready() const {
-            return loadedGen.load() == reqGen.load() && modelOk.load() && !runFailed.load();
+        // Applies the thread tuning to the calling thread (again after the
+        // chain restarted the thread or the option changed).
+        void applyPerf() {
+            std::thread::id me = std::this_thread::get_id();
+            if (me != perfThread || perfDirty.exchange(false)) {
+                perf.rebind(fastCores.load(), ADPF_TARGET_NS);
+                perfThread = me;
+            }
         }
 
-        void requestReset(int afRate) {
-            resetRate = afRate;
-            resetReq.fetch_add(1);
-            notify();
+        // Takes over a freshly loaded model. Call only while NR is bypassed.
+        void adoptPendingModel() {
+            if (pendingGenAtomic.load(std::memory_order_acquire) == currentGen) { return; }
+            std::unique_lock<std::mutex> lck(loadMtx, std::try_to_lock);
+            // Never block the audio thread, and never destroy an ORT session
+            // here: wait until the loader has disposed of the previous one.
+            if (!lck.owns_lock() || retired) { return; }
+            retired = std::move(current);        // destroyed by the loader thread
+            current = std::move(pending);
+            currentGen = pendingGen;
+            runFailed = false;
+            framesSinceReset = 0;
+            lck.unlock();
+            loadCv.notify_one();
         }
 
-        bool resetDone() const { return resetAck.load(std::memory_order_acquire) == resetReq.load(std::memory_order_relaxed); }
-
-        void setFeeding(bool f) {
-            feeding.store(f);
-            notify();
+        // True if the requested model is loaded, adopted and working.
+        bool modelReady() const {
+            return current && currentGen == reqGenAtomic.load() && !runFailed.load();
         }
 
-        void notify() { cv.notify_one(); }
+        void reset(int afRate) {
+            if (afRate <= 0) { afRate = 48000; }
+            down.init((double)afRate, (double)MODEL_RATE);
+            up.init((double)MODEL_RATE, (double)afRate);
+            std::fill(frameBuf, frameBuf + NFFT, 0.0f);
+            std::fill(ola, ola + NFFT, 0.0f);
+            for (auto& f : specHist) { std::fill(f, f + 2 * BINS, 0.0f); }
+            histPos = 0;
+            pending8.clear();
+            x8.clear();
+            y8.clear();
+            outBuf.clear();
+            outPos = 0;
+            alphaCur = alphaFor(depthDb.load());
+            framesSinceReset = 0;
+            if (current) { current->resetState(); }
+        }
 
-        SpscRing<float> in;   // AF -> worker, mono at AF rate
-        SpscRing<float> out;  // worker -> AF, mono at AF rate
+        // Processes `n` mono samples; the result is appended to the output
+        // FIFO. Returns false after an inference error (see status()).
+        bool process(const float* in, int n) {
+            if (!current || runFailed.load()) { return false; }
+            x8.clear();
+            down.process(in, n, x8);
+            pending8.insert(pending8.end(), x8.begin(), x8.end());
+
+            y8.clear();
+            size_t pos = 0;
+            while (pending8.size() - pos >= (size_t)HOP) {
+                if (!processFrame(&pending8[pos])) { return false; }
+                pos += HOP;
+            }
+            if (pos > 0) { pending8.erase(pending8.begin(), pending8.begin() + pos); }
+
+            if (!y8.empty()) {
+                // Compact the FIFO now and then instead of on every read.
+                if (outPos > 8192) {
+                    outBuf.erase(outBuf.begin(), outBuf.begin() + outPos);
+                    outPos = 0;
+                }
+                up.process(y8.data(), (int)y8.size(), outBuf);
+            }
+            return true;
+        }
+
+        size_t outAvailable() const { return outBuf.size() - outPos; }
+
+        int popOutput(float* dst, int n) {
+            int k = (int)std::min<size_t>((size_t)n, outAvailable());
+            std::copy(outBuf.begin() + outPos, outBuf.begin() + outPos + k, dst);
+            outPos += k;
+            return k;
+        }
 
         // ================= shared =================
 
         std::atomic<float> depthDb { 35.0f };
-        std::atomic<bool> overload { false };
 
-        // Diagnostics (written by the worker).
+        // Diagnostics (written by the AF thread).
         std::atomic<float> frameAvgUs { 0.0f };
         std::atomic<float> frameMaxUs { 0.0f };
-        std::atomic<float> loadPct { 0.0f };
+        std::atomic<float> loadPct { 0.0f };     // average frame time / hop period
         std::atomic<uint64_t> frames { 0 };
         std::atomic<uint64_t> lateFrames { 0 };
-        std::atomic<uint64_t> outOverruns { 0 };
         std::atomic<bool> statsResetRequest { false };
 
     private:
@@ -165,54 +228,46 @@ namespace neural_nr {
             return (s == std::string::npos) ? p : p.substr(s + 1);
         }
 
-        void workerMain() {
+        // ---- loader thread ----
+
+        void loaderMain() {
+            std::unique_lock<std::mutex> lck(loadMtx);
             while (!quit) {
-                bool work = false;
-
-                if (perfDirty.exchange(false)) { perf.apply(fastCores.load(), ADPF_TARGET_NS); }
-
-                uint32_t rq = resetReq.load(std::memory_order_acquire);
-                if (rq != resetAck.load(std::memory_order_relaxed)) {
-                    doReset(resetRate.load());
-                    resetAck.store(rq, std::memory_order_release);
-                    work = true;
+                // Dispose of a model the AF thread has replaced.
+                if (retired) {
+                    auto old = std::move(retired);
+                    lck.unlock();
+                    old.reset();
+                    lck.lock();
+                    continue;
                 }
-
-                if (!feeding.load()) {
-                    uint32_t g = reqGen.load();
-                    if (g != loadedGen.load()) {
-                        loadRequested(g);
-                        work = true;
+                if (reqGen != loadedGen) {
+                    uint32_t gen = reqGen;
+                    std::string path = reqPath;
+                    bool xnn = reqXnnpack;
+                    lck.unlock();
+                    std::unique_ptr<OrtModel> m;
+                    bool ok = loadModel(path, xnn, m);
+                    lck.lock();
+                    // A newer request supersedes this result; loop again.
+                    if (gen == reqGen) {
+                        pending = std::move(m);
+                        pendingGen = gen;
+                        pendingGenAtomic.store(gen, std::memory_order_release);
+                        loadOk = ok;
                     }
+                    loadedGen = gen;
+                    loadedGenAtomic.store(gen);
+                    continue;
                 }
-                else if (model && modelOk.load() && !runFailed.load()) {
-                    work = processAvailable() || work;
-                }
-
-                if (!work) {
-                    // Every request and every AF block notifies the worker; the
-                    // timeout is only a safety net. Long while idle (battery).
-                    std::unique_lock<std::mutex> lk(cvMtx);
-                    cv.wait_for(lk, std::chrono::milliseconds(feeding.load() ? 2 : 100));
-                }
+                loadCv.wait(lck);
             }
         }
 
-        void loadRequested(uint32_t gen) {
-            std::string path;
-            bool xnn;
-            {
-                std::lock_guard<std::mutex> lck(reqMtx);
-                path = reqPath;
-                xnn = reqXnnpack;
-            }
-            modelOk = false;
-            runFailed = false;
-            model.reset();
+        bool loadModel(const std::string& path, bool xnn, std::unique_ptr<OrtModel>& out) {
             if (path.empty()) {
                 setStatus("No model");
-                loadedGen = gen;
-                return;
+                return false;
             }
             setStatus("Loading " + baseName(path) + "...");
             auto m = std::make_unique<OrtModel>();
@@ -231,66 +286,19 @@ namespace neural_nr {
             }
             if (!ok) {
                 setStatus("Model error: " + err);
-                loadedGen = gen;
-                return;
+                return false;
             }
             char buf[256];
             std::snprintf(buf, sizeof(buf), "Loaded %s: %s, state %lld, norm init %s, %.0f ms", baseName(path).c_str(),
                           m->provider.c_str(), (long long)m->stateSize, m->hasNormInit ? "yes" : "NO (zeros)", ms);
             setStatus(buf);
-            model = std::move(m);
-            modelOk = true;
-            clearOverload();
-            framesSinceReset = 0;
-            loadedGen = gen;
-        }
-
-        void doReset(int afRate) {
-            in.drain();
-            if (afRate <= 0) { afRate = 48000; }
-            down.init((double)afRate, (double)MODEL_RATE);
-            up.init((double)MODEL_RATE, (double)afRate);
-            std::fill(frameBuf, frameBuf + NFFT, 0.0f);
-            std::fill(ola, ola + NFFT, 0.0f);
-            for (auto& f : specHist) { std::fill(f, f + 2 * BINS, 0.0f); }
-            histPos = 0;
-            pending8.clear();
-            pendPos = 0;
-            alphaCur = alphaFor(depthDb.load());
-            highLoadFrames = 0;
-            framesSinceReset = 0;
-            if (model) { model->resetState(); }
-        }
-
-        static float alphaFor(float db) { return std::pow(10.0f, -std::max(0.0f, db) / 20.0f); }
-
-        // Processes whatever input is queued. Returns true if anything was done.
-        bool processAvailable() {
-            size_t n = in.read(inTmp, IN_CHUNK);
-            if (n == 0) { return false; }
-
-            x8.clear();
-            down.process(inTmp, (int)n, x8);
-            pending8.insert(pending8.end(), x8.begin(), x8.end());
-
-            y8.clear();
-            while (pending8.size() - pendPos >= (size_t)HOP) {
-                if (!processFrame(&pending8[pendPos])) { return true; }
-                pendPos += HOP;
-            }
-            if (pendPos > 0) {
-                pending8.erase(pending8.begin(), pending8.begin() + pendPos);
-                pendPos = 0;
-            }
-
-            if (!y8.empty()) {
-                yOut.clear();
-                up.process(y8.data(), (int)y8.size(), yOut);
-                size_t w = out.write(yOut.data(), yOut.size());
-                if (w < yOut.size()) { outOverruns++; }
-            }
+            out = std::move(m);
             return true;
         }
+
+        // ---- AF thread ----
+
+        static float alphaFor(float db) { return std::pow(10.0f, -std::max(0.0f, db) / 20.0f); }
 
         bool processFrame(const float* hop) {
             using clock = std::chrono::steady_clock;
@@ -305,14 +313,14 @@ namespace neural_nr {
             stft.analyze(frameBuf, spec);      // frame t, kept as future noisy reference
             histPos = (histPos + 1) % NOISY_OFFSET_FRAMES;
 
-            std::copy(spec, spec + 2 * BINS, model->specInput());
+            std::copy(spec, spec + 2 * BINS, current->specInput());
             std::string err;
-            if (!model->run(err)) {
+            if (!current->run(err)) {
                 runFailed = true;
                 setStatus("Inference error: " + err);
                 return false;
             }
-            const float* enh = model->specOutput();
+            const float* enh = current->specOutput();
 
             // Depth = attenuation limit: alpha * noisy[t-4] + (1 - alpha) * enh[t].
             float target = alphaFor(depthDb.load(std::memory_order_relaxed));
@@ -327,15 +335,15 @@ namespace neural_nr {
             std::copy(ola + HOP, ola + NFFT, ola);
             std::fill(ola + HOP, ola + NFFT, 0.0f);
 
-            double us = std::chrono::duration<double, std::micro>(clock::now() - t0).count();
-            perf.report((int64_t)(us * 1000.0));
-            updateStats(us);
+            int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count();
+            perf.report(ns);
+            updateStats((double)ns / 1000.0);
             return true;
         }
 
         void updateStats(double us) {
             if (statsResetRequest.exchange(false)) {
-                frameAvgUs = 0; frameMaxUs = 0; loadPct = 0; frames = 0; lateFrames = 0; outOverruns = 0;
+                frameAvgUs = 0; frameMaxUs = 0; loadPct = 0; frames = 0; lateFrames = 0;
             }
             if (framesSinceReset < STATS_SKIP_FRAMES) {
                 framesSinceReset++;
@@ -348,55 +356,47 @@ namespace neural_nr {
             loadPct = 100.0f * frameAvgUs / (float)HOP_US;
             if (us > HOP_US) { lateFrames++; }
             frames++;
-
-            // Overload guard: the averaged load must stay below the limit.
-            if (frameAvgUs > OVERLOAD_LOAD * (float)HOP_US) {
-                if (++highLoadFrames >= OVERLOAD_FRAMES) { overload = true; }
-            }
-            else {
-                highLoadFrames = 0;
-            }
         }
 
-        static constexpr size_t IN_CHUNK = 4096;
-
-        // Control
-        std::thread worker;
-        std::atomic<bool> quit { false };
-        std::mutex cvMtx;
-        std::condition_variable cv;
-        std::atomic<bool> feeding { false };
-        std::atomic<uint32_t> resetReq { 0 };
-        std::atomic<uint32_t> resetAck { 0 };
-        std::atomic<int> resetRate { 48000 };
-
-        std::mutex reqMtx;
+        // Loader / request state (guarded by loadMtx)
+        std::thread loader;
+        std::mutex loadMtx;
+        std::condition_variable loadCv;
+        bool quit = false;
         std::string reqPath;
         bool reqXnnpack = false;
-        std::atomic<uint32_t> reqGen { 0 };
-        std::atomic<uint32_t> loadedGen { 0 };
-        std::atomic<bool> modelOk { false };
+        uint32_t reqGen = 0;
+        uint32_t loadedGen = 0;
+        std::unique_ptr<OrtModel> pending;
+        uint32_t pendingGen = 0;
+        std::unique_ptr<OrtModel> retired;
+
+        std::atomic<uint32_t> reqGenAtomic { 0 };
+        std::atomic<uint32_t> loadedGenAtomic { 0 };
+        std::atomic<uint32_t> pendingGenAtomic { 0 };
+        std::atomic<bool> loadOk { false };
         std::atomic<bool> runFailed { false };
 
         std::mutex statusMtx;
         std::string statusText = "No model";
 
-        // Worker-only state
-        std::unique_ptr<OrtModel> model;
+        std::atomic<bool> fastCores { true };
+        std::atomic<bool> perfDirty { true };
+
+        // AF-thread state
+        std::thread::id perfThread;
+        std::unique_ptr<OrtModel> current;
+        uint32_t currentGen = 0;
         Stft stft;
         FracResampler down, up;
-        float inTmp[IN_CHUNK];
-        std::vector<float> x8, pending8, y8, yOut;
-        size_t pendPos = 0;
+        std::vector<float> x8, pending8, y8, outBuf;
+        size_t outPos = 0;
         float frameBuf[NFFT] = { 0 };
         float ola[NFFT] = { 0 };
         float specHist[NOISY_OFFSET_FRAMES][2 * BINS] = { { 0 } };
         int histPos = 0;
         float alphaCur = 1.0f;
-        std::atomic<int> highLoadFrames { 0 };  // also reset from the UI thread
         int framesSinceReset = 0;
-        std::atomic<bool> fastCores { true };
-        std::atomic<bool> perfDirty { true };
     };
 
 }

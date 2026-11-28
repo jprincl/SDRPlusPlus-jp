@@ -42,6 +42,8 @@ namespace {
     constexpr int DEFAULT_DEPTH_DB = 35;
     // depth_max of SDR# Communications.umf; used for all ONNX models.
     constexpr int DEPTH_MAX_DB = 100;
+    // NR load (average frame time / hop) above which the panel shows a warning.
+    constexpr float LOAD_WARN_PCT = 90.0f;
     // How often the UI thread re-checks the AF chain links.
     constexpr double WATCHDOG_PERIOD_S = 1.0;
 
@@ -273,7 +275,6 @@ private:
         if (path != st.requestedPath || useXnnpack != st.requestedXnnpack) {
             st.requestedPath = path;
             st.requestedXnnpack = useXnnpack;
-            st.block->clearOverload();
             st.block->engine.requestModel(path, useXnnpack);
         }
         updateActive(st);
@@ -359,10 +360,10 @@ private:
             for (auto& [radio, st] : radios) { st->block->engine.setFastCores(fastCores); }
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Pins the NR thread to the fastest CPU cluster. Without it Android\n"
-                              "may keep the thread on an efficiency core with too little headroom.\n"
-                              "The thread always gets audio priority and, on Android 13+, a\n"
-                              "performance hint (ADPF) with a 6 ms per-frame deadline.");
+            ImGui::SetTooltip("Pins the radio's audio thread (which runs NR) to the fastest CPU\n"
+                              "cluster while NR is on. Without it Android may keep the thread on an\n"
+                              "efficiency core. The thread also gets audio priority and, on\n"
+                              "Android 13+, a performance hint (ADPF) with a 6 ms per-frame deadline.");
         }
 #endif
 
@@ -477,8 +478,6 @@ private:
         std::string id = "##neural_nr_" + name + "_" + radio;
 
         if (ImGui::Checkbox(("Enabled" + id + "_en").c_str(), &st.enabled)) {
-            // Re-enabling is the user's way to retry after an overload stop.
-            if (st.enabled) { st.block->clearOverload(); }
             updateActive(st);
             saveRadio(radio, st);
         }
@@ -527,17 +526,12 @@ private:
             ImGui::TextWrapped("NR is bypassed until a valid model is selected.");
         }
 
-        // Overload protection: NR was switched to bypass by itself.
-        if (st.block->overloaded.load()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, red);
-            if (st.block->overloadReason.load() == neural_nr::NeuralNRBlock::OVERLOAD_UNDERRUNS) {
-                ImGui::TextWrapped("NR could not keep up with real time (3 stalls within 20 s) - switched to bypass. "
-                                   "Try a lighter model (dpdfnet2), XNNPACK or fast cores, then re-enable.");
-            }
-            else {
-                ImGui::TextWrapped("Model too slow for this device (load above 95 %% of real time) - switched to bypass. "
-                                   "Try a lighter model (dpdfnet2) or XNNPACK, then re-enable.");
-            }
+        // No automatic bypass: only warn when the model gets close to real time.
+        if (st.block->state.load() != (int)neural_nr::NeuralNRBlock::State::DRY
+            && st.block->engine.loadPct.load() >= LOAD_WARN_PCT) {
+            ImGui::PushStyleColor(ImGuiCol_Text, yellow);
+            ImGui::TextWrapped("NR load %.0f %% of real time - audio may stutter on this device. "
+                               "Try dpdfnet2, XNNPACK or switch NR off.", st.block->engine.loadPct.load());
             ImGui::PopStyleColor();
         }
 
@@ -571,15 +565,14 @@ private:
         ImGui::Text("Load: %.1f %% of real time", e.loadPct.load());
         ImGui::PopStyleColor();
         ImGui::Text("Frames: %llu  late (> hop): %llu", (unsigned long long)e.frames.load(), (unsigned long long)e.lateFrames.load());
-        ImGui::Text("Underruns: %llu  Resyncs: %llu  Overruns: in %llu / out %llu", (unsigned long long)b.underruns.load(),
-                    (unsigned long long)b.resyncs.load(), (unsigned long long)b.inOverruns.load(), (unsigned long long)e.outOverruns.load());
+        ImGui::Text("AF block: %d smp, %.0f us avg / %.0f us max", b.lastBlockSize.load(), b.procAvgUs.load(), b.procMaxUs.load());
+        ImGui::Text("AF block load: %.1f %%, late blocks: %llu", b.blockLoadPct.load(), (unsigned long long)b.lateBlocks.load());
+        ImGui::Text("FIFO underruns: %llu (must stay 0)", (unsigned long long)b.fifoUnderruns.load());
         int cpu = e.perf.cpu();
         if (cpu >= 0) {
-            ImGui::Text("NR thread on CPU %d (max %d MHz, fastest core %d MHz)", cpu, e.perf.cpuMaxMHz(cpu), e.perf.fastestMHz());
+            ImGui::Text("Audio thread on CPU %d (max %d MHz, fastest core %d MHz)", cpu, e.perf.cpuMaxMHz(cpu), e.perf.fastestMHz());
         }
         ImGui::TextWrapped("Scheduling: %s", e.perf.describe().c_str());
-        ImGui::Text("AF block: %d smp, %.0f us avg / %.0f us max, late %llu", b.lastBlockSize.load(), b.procAvgUs.load(),
-                    b.procMaxUs.load(), (unsigned long long)b.lateBlocks.load());
         ImGui::Text("Blocks: %llu  Re-links: %llu", (unsigned long long)b.blockCount.load(), (unsigned long long)st.relinks);
     }
 

@@ -34,6 +34,13 @@ namespace neural_nr {
     public:
         ~ThreadPerf() { close(); }
 
+        // Re-applies everything to the calling thread (the ADPF session is
+        // bound to a thread id, so it is recreated).
+        void rebind(bool fastCores, int64_t targetNs) {
+            close();
+            apply(fastCores, targetNs);
+        }
+
         // Call from the thread to tune. `targetNs` is the per-frame deadline
         // handed to ADPF.
         void apply(bool fastCores, int64_t targetNs) {
