@@ -61,6 +61,7 @@ public:
         config.acquire();
         std::string dir = config.conf.contains("modelDir") ? config.conf["modelDir"].get<std::string>() : defaultModelDir();
         if (config.conf.contains("useXnnpack") && config.conf["useXnnpack"].is_boolean()) { useXnnpack = config.conf["useXnnpack"].get<bool>(); }
+        if (config.conf.contains("fastCores") && config.conf["fastCores"].is_boolean()) { fastCores = config.conf["fastCores"].get<bool>(); }
         config.release();
         setDirBuffer(dir);
         rescanModels();
@@ -121,6 +122,7 @@ private:
         auto st = std::make_unique<RadioState>();
         st->block = std::make_unique<neural_nr::NeuralNRBlock>();
         st->block->init(nullptr);
+        st->block->engine.setFastCores(fastCores);
         float sr = sigpath::sinkManager.getStreamSampleRate(radio);
         if (sr > 0) { st->block->sampleRate = (int)sr; }
 
@@ -349,6 +351,20 @@ private:
             ImGui::SetTooltip("ONNX Runtime XNNPACK execution provider (single thread).\n"
                               "Often faster on ARM; compare both in the Benchmark.");
         }
+#ifdef __ANDROID__
+        if (ImGui::Checkbox(("Run NR on fast CPU cores##neural_nr_fast_" + name).c_str(), &fastCores)) {
+            config.acquire();
+            config.conf["fastCores"] = fastCores;
+            config.release(true);
+            for (auto& [radio, st] : radios) { st->block->engine.setFastCores(fastCores); }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Pins the NR thread to the fastest CPU cluster. Without it Android\n"
+                              "may keep the thread on an efficiency core with too little headroom.\n"
+                              "The thread always gets audio priority and, on Android 13+, a\n"
+                              "performance hint (ADPF) with a 6 ms per-frame deadline.");
+        }
+#endif
 
         drawBenchmark(red, green);
 
@@ -404,6 +420,7 @@ private:
             cfg.noiseInput = (benchInput == 0);
             cfg.paced = benchPaced;
             cfg.xnnpack = useXnnpack;
+            cfg.fastCores = fastCores;
             cfg.frames = lengthFrames[std::clamp(benchLength, 0, 2)];
             bench.start(cfg);
         }
@@ -431,10 +448,11 @@ private:
                           r.name.c_str(), r.state.c_str(), r.provider.c_str(), r.loadMs, (long long)r.freqBins, (long long)r.stateSize, r.framesDone,
                           r.framesTotal, r.avgUs, r.p50Us, r.p99Us, r.maxUs, r.rtAvgPct, r.rtMaxPct, r.periodMs, r.lateFrames,
                           err ? ", error: " : "", err ? r.error.c_str() : "");
-            report += std::string(line) + "\n";
+            report += std::string(line) + "; sched: " + r.sched + ", last CPU " + std::to_string(r.lastCpu) + "\n";
             if (r.state == "queued" || r.state == "loading" || err) { continue; }
 
             ImGui::TextWrapped("Backend: %s", r.provider.c_str());
+            ImGui::TextWrapped("Scheduling: %s; last CPU %d", r.sched.c_str(), r.lastCpu);
             ImGui::Text("Load: %.0f ms   F=%lld  state=%lld", r.loadMs, (long long)r.freqBins, (long long)r.stateSize);
             ImGui::Text("Frames: %d / %d", r.framesDone, r.framesTotal);
             ImGui::Text("Frame: avg %.0f us, p50 %.0f, p99 %.0f, max %.0f", r.avgUs, r.p50Us, r.p99Us, r.maxUs);
@@ -513,8 +531,8 @@ private:
         if (st.block->overloaded.load()) {
             ImGui::PushStyleColor(ImGuiCol_Text, red);
             if (st.block->overloadReason.load() == neural_nr::NeuralNRBlock::OVERLOAD_UNDERRUNS) {
-                ImGui::TextWrapped("Model too slow for this device (audio could not keep up) - switched to bypass. "
-                                   "Try a lighter model (dpdfnet2) or XNNPACK, then re-enable.");
+                ImGui::TextWrapped("NR could not keep up with real time (3 stalls within 20 s) - switched to bypass. "
+                                   "Try a lighter model (dpdfnet2), XNNPACK or fast cores, then re-enable.");
             }
             else {
                 ImGui::TextWrapped("Model too slow for this device (load above 95 %% of real time) - switched to bypass. "
@@ -553,8 +571,13 @@ private:
         ImGui::Text("Load: %.1f %% of real time", e.loadPct.load());
         ImGui::PopStyleColor();
         ImGui::Text("Frames: %llu  late (> hop): %llu", (unsigned long long)e.frames.load(), (unsigned long long)e.lateFrames.load());
-        ImGui::Text("Underruns: %llu  Overruns: in %llu / out %llu", (unsigned long long)b.underruns.load(),
-                    (unsigned long long)b.inOverruns.load(), (unsigned long long)e.outOverruns.load());
+        ImGui::Text("Underruns: %llu  Resyncs: %llu  Overruns: in %llu / out %llu", (unsigned long long)b.underruns.load(),
+                    (unsigned long long)b.resyncs.load(), (unsigned long long)b.inOverruns.load(), (unsigned long long)e.outOverruns.load());
+        int cpu = e.perf.cpu();
+        if (cpu >= 0) {
+            ImGui::Text("NR thread on CPU %d (max %d MHz, fastest core %d MHz)", cpu, e.perf.cpuMaxMHz(cpu), e.perf.fastestMHz());
+        }
+        ImGui::TextWrapped("Scheduling: %s", e.perf.describe().c_str());
         ImGui::Text("AF block: %d smp, %.0f us avg / %.0f us max, late %llu", b.lastBlockSize.load(), b.procAvgUs.load(),
                     b.procMaxUs.load(), (unsigned long long)b.lateBlocks.load());
         ImGui::Text("Blocks: %llu  Re-links: %llu", (unsigned long long)b.blockCount.load(), (unsigned long long)st.relinks);
@@ -572,6 +595,7 @@ private:
 
     double sinceWatchdog = 0;
     bool useXnnpack = false;
+    bool fastCores = true;   // Android only: pin NR threads to the fast cluster
 
     neural_nr::Benchmark bench;
     int benchModel = 0;      // 0 = all models, otherwise index + 1

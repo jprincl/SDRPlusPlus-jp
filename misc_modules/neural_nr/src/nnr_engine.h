@@ -21,6 +21,7 @@
 
 #include "dsp_util.h"
 #include "ort_model.h"
+#include "thread_perf.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -47,6 +48,12 @@ namespace neural_nr {
         // Overload: sustained frame time above this share of the hop period.
         static constexpr float OVERLOAD_LOAD = 0.95f;
         static constexpr int OVERLOAD_FRAMES = 150;  // 1.5 s
+        // Frames after a reset / model load that are left out of the timing
+        // statistics: the first ORT runs are much slower (lazy init, caches).
+        static constexpr int STATS_SKIP_FRAMES = 20;
+        // Per-frame deadline handed to Android ADPF: well below the 10 ms hop
+        // so the scheduler keeps headroom.
+        static constexpr int64_t ADPF_TARGET_NS = 6000000;
 
         NeuralEngine() {
             in.init(1 << 17);
@@ -98,6 +105,15 @@ namespace neural_nr {
             overload = false;
             highLoadFrames = 0;
         }
+
+        // Android: pin the worker to the fastest cores (re-applied by the worker).
+        void setFastCores(bool on) {
+            fastCores = on;
+            perfDirty = true;
+            notify();
+        }
+
+        ThreadPerf perf;  // describe()/cpu() are safe from the UI thread
 
         // ================= AF thread =================
 
@@ -152,6 +168,8 @@ namespace neural_nr {
         void workerMain() {
             while (!quit) {
                 bool work = false;
+
+                if (perfDirty.exchange(false)) { perf.apply(fastCores.load(), ADPF_TARGET_NS); }
 
                 uint32_t rq = resetReq.load(std::memory_order_acquire);
                 if (rq != resetAck.load(std::memory_order_relaxed)) {
@@ -223,6 +241,7 @@ namespace neural_nr {
             model = std::move(m);
             modelOk = true;
             clearOverload();
+            framesSinceReset = 0;
             loadedGen = gen;
         }
 
@@ -239,6 +258,7 @@ namespace neural_nr {
             pendPos = 0;
             alphaCur = alphaFor(depthDb.load());
             highLoadFrames = 0;
+            framesSinceReset = 0;
             if (model) { model->resetState(); }
         }
 
@@ -308,6 +328,7 @@ namespace neural_nr {
             std::fill(ola + HOP, ola + NFFT, 0.0f);
 
             double us = std::chrono::duration<double, std::micro>(clock::now() - t0).count();
+            perf.report((int64_t)(us * 1000.0));
             updateStats(us);
             return true;
         }
@@ -315,6 +336,10 @@ namespace neural_nr {
         void updateStats(double us) {
             if (statsResetRequest.exchange(false)) {
                 frameAvgUs = 0; frameMaxUs = 0; loadPct = 0; frames = 0; lateFrames = 0; outOverruns = 0;
+            }
+            if (framesSinceReset < STATS_SKIP_FRAMES) {
+                framesSinceReset++;
+                return;
             }
             bool first = frames.load() == 0;
             const float a = 0.02f;
@@ -369,6 +394,9 @@ namespace neural_nr {
         int histPos = 0;
         float alphaCur = 1.0f;
         std::atomic<int> highLoadFrames { 0 };  // also reset from the UI thread
+        int framesSinceReset = 0;
+        std::atomic<bool> fastCores { true };
+        std::atomic<bool> perfDirty { true };
     };
 
 }

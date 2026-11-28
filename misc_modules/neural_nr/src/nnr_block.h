@@ -27,7 +27,11 @@ namespace neural_nr {
     //
     // The AF thread never waits for the worker. If wet samples are late
     // (underrun), the aligned dry signal is used for them and the late samples
-    // are dropped when they arrive, so the alignment is preserved.
+    // are dropped when they arrive, so the alignment is preserved. If the
+    // worker stays behind for more than one block, chasing the backlog would
+    // only produce a run of underruns; instead the block resyncs: crossfade to
+    // dry, reset, fresh prefill, fade back in. Only repeated resyncs within a
+    // short time count as overload.
     class NeuralNRBlock : public dsp::Processor<dsp::stereo_t, dsp::stereo_t> {
         using base_type = dsp::Processor<dsp::stereo_t, dsp::stereo_t>;
         using clock = std::chrono::steady_clock;
@@ -60,7 +64,8 @@ namespace neural_nr {
         std::atomic<float> mixLevel { 0.0f };     // 0 = dry, 1 = wet
         std::atomic<float> latencyMs { 0.0f };    // constant path latency (dry and wet)
         std::atomic<int> configuredRate { 0 };
-        std::atomic<uint64_t> underruns { 0 };    // wet samples missing while NR active
+        std::atomic<uint64_t> underruns { 0 };    // underrun events while NR active
+        std::atomic<uint64_t> resyncs { 0 };      // automatic resyncs after a stall
         std::atomic<uint64_t> inOverruns { 0 };   // engine input ring full (worker far behind)
         std::atomic<uint64_t> blockCount { 0 };
         std::atomic<uint64_t> lateBlocks { 0 };   // AF block processing slower than real time
@@ -108,8 +113,9 @@ namespace neural_nr {
         static constexpr float RAMP_MS = 30.0f;
         static constexpr int WARMUP_EXTRA_HOPS = 8;      // frames after the lookahead before fading in
         static constexpr int JITTER_HOPS = 3;            // worker scheduling / frame time margin
-        static constexpr int UNDERRUN_LIMIT = 3;         // underruns per window => overload
-        static constexpr int64_t UNDERRUN_WINDOW_NS = 3000000000LL;
+        static constexpr int RESYNC_AFTER_BLOCKS = 2;    // consecutive underrun blocks => resync
+        static constexpr int RESYNC_LIMIT = 3;           // resyncs per window => overload
+        static constexpr int64_t RESYNC_WINDOW_NS = 20000000000LL;
 
         // (Re)configures latency budget and dry delay for a rate / block size.
         void configure(int fs, int block) {
@@ -141,16 +147,30 @@ namespace neural_nr {
             engine.setFeeding(false);
             st = State::DRY;
             mix = 0.0f;
+            resyncPending = false;
+            underrunBlocks = 0;
         }
 
-        void noteUnderrun() {
-            underruns++;
-            int64_t now = nowNs();
-            if (now - underrunWindowStart > UNDERRUN_WINDOW_NS) {
-                underrunWindowStart = now;
-                underrunsInWindow = 0;
+        // Called once per AF block while NR is active: `missing` = wet samples
+        // that were not ready in time.
+        void trackUnderrun(int missing) {
+            if (missing <= 0) {
+                underrunBlocks = 0;
+                return;
             }
-            if (++underrunsInWindow >= UNDERRUN_LIMIT && !overloaded) {
+            if (underrunBlocks == 0) { underruns++; } // count events, not blocks
+            if (++underrunBlocks < RESYNC_AFTER_BLOCKS || resyncPending) { return; }
+
+            // Worker stalled: resync instead of chasing the backlog.
+            resyncPending = true;
+            st = State::FADING;
+            resyncs++;
+            int64_t now = nowNs();
+            if (now - resyncWindowStart > RESYNC_WINDOW_NS) {
+                resyncWindowStart = now;
+                resyncsInWindow = 0;
+            }
+            if (++resyncsInWindow >= RESYNC_LIMIT && !overloaded) {
                 overloadReason = OVERLOAD_UNDERRUNS;
                 overloaded = true;
             }
@@ -205,7 +225,8 @@ namespace neural_nr {
                 if (!want) { st = State::FADING; }
                 break;
             case State::FADING:
-                if (want) { st = State::WET; }
+                // A resync always completes (fade out, reset, fade in again).
+                if (want && !resyncPending) { st = State::WET; }
                 else if (mix <= 0.0f) { stopWet(); }
                 break;
             }
@@ -228,11 +249,12 @@ namespace neural_nr {
                 if (debt == 0 && i < count) {
                     i += (int)engine.out.read(wet.data() + i, (size_t)(count - i));
                 }
-                if (i < count) {
-                    debt += (int64_t)(count - i);
+                int missing = count - i;
+                if (missing > 0) {
+                    debt += (int64_t)missing;
                     for (; i < count; i++) { wet[i] = 0.5f * (dryBuf[i].l + dryBuf[i].r); }
-                    if (st == State::WET) { noteUnderrun(); }
                 }
+                if (st == State::WET || st == State::FADING) { trackUnderrun(missing); }
                 warmCount += (uint64_t)count;
             }
 
@@ -262,7 +284,7 @@ namespace neural_nr {
 
         void updateStats(int count, double procUs) {
             if (statsResetRequest.exchange(false)) {
-                blockCount = 0; lateBlocks = 0; underruns = 0; inOverruns = 0; procAvgUs = 0; procMaxUs = 0;
+                blockCount = 0; lateBlocks = 0; underruns = 0; resyncs = 0; inOverruns = 0; procAvgUs = 0; procMaxUs = 0;
                 engine.statsResetRequest = true;
             }
             int sr = std::max(1, cfgRate);
@@ -287,8 +309,10 @@ namespace neural_nr {
         int64_t debt = 0;
         uint64_t warmCount = 0;
         uint64_t warmNeeded = 0;
-        int64_t underrunWindowStart = 0;
-        int underrunsInWindow = 0;
+        int underrunBlocks = 0;
+        bool resyncPending = false;
+        int64_t resyncWindowStart = 0;
+        int resyncsInWindow = 0;
         StereoDelay dry;
         std::vector<dsp::stereo_t> dryBuf;
         std::vector<float> wet, mono;

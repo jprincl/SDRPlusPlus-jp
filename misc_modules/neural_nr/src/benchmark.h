@@ -11,6 +11,7 @@
 
 #include "model_store.h"
 #include "ort_model.h"
+#include "thread_perf.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -29,6 +30,7 @@ namespace neural_nr {
         bool noiseInput = true;  // false = digital silence
         bool paced = true;
         bool xnnpack = false;
+        bool fastCores = true;   // same thread tuning as the live NR worker
         int frames = 1000;
     };
 
@@ -38,6 +40,8 @@ namespace neural_nr {
         std::string error;
         std::string io;
         std::string provider;
+        std::string sched;   // thread tuning applied (priority, affinity, ADPF)
+        int lastCpu = -1;
         double loadMs = 0;
         double periodMs = 10.0;
         int64_t freqBins = 0;
@@ -133,6 +137,8 @@ namespace neural_nr {
 
         void workerMain(BenchConfig cfg) {
             using clock = std::chrono::steady_clock;
+            ThreadPerf perf;
+            perf.apply(cfg.fastCores, 6000000);
             for (size_t mi = 0; mi < cfg.models.size() && !stopReq; mi++) {
                 BenchResult r;
                 {
@@ -154,6 +160,7 @@ namespace neural_nr {
                 r.loadMs = std::chrono::duration<double, std::milli>(clock::now() - tl0).count();
                 r.io = model.ioSummary;
                 r.provider = model.provider;
+                r.sched = perf.describe();
                 r.freqBins = model.freqBins;
                 r.stateSize = model.stateSize;
 
@@ -190,6 +197,8 @@ namespace neural_nr {
                         break;
                     }
 
+                    perf.report((int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+                    r.lastCpu = perf.cpu();
                     if (f >= WARMUP_FRAMES) {
                         double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
                         times.push_back(us);
