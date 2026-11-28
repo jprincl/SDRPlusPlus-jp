@@ -6,11 +6,44 @@ mirrors the parameters and behaviour of the SDR# plugin *Audio Neural Noise
 Reduction* with the *Communications* model, but uses the original open
 models published by Ceva.
 
-> Status: **phase 2a – benchmark.** UI, config, model discovery and
-> diagnostics work; audio is still passed through unchanged. The *Benchmark*
-> section runs the models on synthetic input to measure whether they run in
-> real time on the device. Audio integration follows once a default model is
-> chosen.
+> Status: **phase 2 – full audio integration.** Verification against SDR#
+> (phase 4) is pending.
+
+## Signal path
+
+```
+radio AF (stereo, sink rate, e.g. 48 kHz)
+ ├─ dry: stereo delay line (same latency as the NR path) ──────────────┐
+ └─ NR:  (L+R)/2 → resample to 8 kHz → STFT (Vorbis 160, hop 80)        │ crossfade
+         → DPDFNet (streamed GRU/normalisation state)                   │ (30 ms)
+         → Depth mix with the noisy frame aligned to the lookahead      │
+         → inverse STFT → resample to sink rate → mono, L = R ──────────┘
+```
+
+- The network runs in its own worker thread; the audio thread never waits for it.
+- **Depth** is the attenuation limit of Ceva's reference: `alpha = 10^(-Depth/20)`,
+  `out = alpha · noisy[t−4] + (1 − alpha) · enhanced[t]`, in the STFT domain at 8 kHz.
+- **Bypass**: the block always stays in the radio's audio chain. When NR is off, the dry
+  signal goes through the delay line and inference is skipped entirely. Switching on/off
+  crossfades; when switching on, the network state is reset and the fade-in starts after
+  a warm-up (lookahead plus 8 frames).
+- **Model change** (or XNNPACK toggle): NR fades to the dry path, the new model loads in the
+  background, then NR fades back in. Audio never stops.
+- **Latency** is constant (shown in *Diagnostics*), about 100–120 ms at 48 kHz: 50 ms of
+  STFT and model lookahead, plus buffering for the hand-off between the audio and worker threads.
+
+## Overload protection
+
+If the device cannot run the model in real time, NR switches itself to bypass (with a
+crossfade) and the panel shows a red message. Triggers: average frame time above 95 % of
+the 10 ms hop for 1.5 s, or 3 audio underruns within 3 s. Re-enable NR (or pick another
+model) to try again.
+
+## Default model
+
+As in SDR#, the first model in alphabetical order is used until you pick one. With both
+Ceva 8 kHz files in the folder this is `dpdfnet2_8khz`, which also runs in real time on
+older devices. `dpdfnet8_8khz` (the network of SDR# *Communications*) needs a faster CPU.
 
 ## Inference runtime
 
@@ -30,7 +63,11 @@ The module does **not** link against ONNX Runtime; it loads the library at runti
 loading fails (library missing, wrong ABI, too old), the module still loads and shows
 the exact error at the top of its panel.
 
-## Benchmark (phase 2a)
+**Use XNNPACK backend** (panel checkbox) uses ONNX Runtime's XNNPACK execution provider,
+also single-threaded. It is often faster on ARM; if it cannot be enabled, the plain CPU
+provider is used and the reason is shown.
+
+## Benchmark
 
 *Benchmark* in the module panel:
 
@@ -83,7 +120,7 @@ Same set as the SDR# plugin; stored per radio in `neural_nr_config.json`.
 
 | Parameter | Range | Default | Description |
 |---|---|---|---|
-| **Enabled** | on/off | off | Turns NR on. NR runs only when a valid model is selected; otherwise audio is bypassed. Toggling crossfades (~30 ms), no clicks. |
+| **Enabled** | on/off | off | Turns NR on. NR runs only when a valid model is loaded; otherwise audio is bypassed. Toggling crossfades (30 ms), no clicks. |
 | **Model** | `*.onnx` in the folder | first model | Network used for this radio. If the saved model is missing, the first one is used. |
 | **Depth** | 0–100 dB, step 1 | 35 dB | Attenuation limit: maximum noise suppression. 0 dB = no suppression, 100 dB = full network output. The noisy signal is mixed back with `alpha = 10^(-Depth/20)`. |
 
@@ -94,11 +131,13 @@ intended for voice (SSB, AM, NFM). Music and digital modes are not the target.
 
 ## Diagnostics
 
-The *Diagnostics* tree in the panel shows: chain link state, active/bypass and
-crossfade position, input and model sample rate, latency, processing time per
-audio block and per model frame (average/maximum), load in % of real time, late
-blocks, buffer underruns/overruns and the number of automatic chain re-links. *Reset
-stats* zeroes the counters.
+Below the parameters the panel shows the model file status and the engine status (loaded
+model, backend, state size, whether the normalisation init values were found, load time,
+or the error). The *Diagnostics* tree shows: chain link state, NR state (bypass / resetting /
+warming up / active / fading out) and crossfade position, input and model sample rate,
+latency, time per model frame (average/maximum) and load in % of real time, late frames,
+buffer underruns and overruns, audio-thread block time and automatic chain re-links.
+*Reset stats* zeroes the counters.
 
 In RAW mode the radio unlinks all audio post-processing blocks. The module
 re-links itself automatically once another mode is selected.
