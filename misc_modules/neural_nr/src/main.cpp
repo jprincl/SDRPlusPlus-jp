@@ -16,6 +16,8 @@
 #include <vector>
 #include "nnr_block.h"
 #include "model_store.h"
+#include "ort_runtime.h"
+#include "benchmark.h"
 
 // Neural noise reduction (DPDFNet, Ceva, Apache-2.0) for the radio AF chain.
 // Mirrors the SDR# "Audio Neural Noise Reduction" plugin: Enabled / Model /
@@ -62,11 +64,16 @@ public:
         setDirBuffer(dir);
         rescanModels();
 
+        // Load ONNX Runtime up front so its status/error is visible at once.
+        // Desktop: the SDR++ root folder is searched before the default paths.
+        neural_nr::OrtRuntime::get().ensureLoaded({ core::args["root"].s() });
+
         gui::menu.registerEntry(name, menuHandler, this, this);
         updateBindings();
     }
 
     ~NeuralNRModule() {
+        bench.stop();
         disable();
         gui::menu.removeEntry(name);
     }
@@ -285,6 +292,14 @@ private:
         const ImVec4 yellow(1.0f, 0.85f, 0.2f, 1.0f);
         const ImVec4 green(0.4f, 0.9f, 0.4f, 1.0f);
 
+        // Inference runtime status (library load errors end up here).
+        {
+            auto& rt = neural_nr::OrtRuntime::get();
+            ImGui::PushStyleColor(ImGuiCol_Text, rt.isLoaded() ? green : red);
+            ImGui::TextWrapped("%s", rt.status().c_str());
+            ImGui::PopStyleColor();
+        }
+
         // Model folder (typed path: there is no file picker on Android).
         ImGui::LeftLabel("Folder");
         ImGui::FillWidth();
@@ -306,6 +321,8 @@ private:
             ImGui::Text("%d model(s) found", (int)models.size());
         }
 
+        drawBenchmark(red, green);
+
         std::lock_guard<std::recursive_mutex> lck(radiosMtx);
         if (radios.empty()) { ImGui::TextUnformatted("No radio instance"); }
         for (auto& [radio, st] : radios) {
@@ -315,6 +332,97 @@ private:
         }
 
         if (!enabled) { style::endDisabled(); }
+    }
+
+    // Phase 2 benchmark panel: runs the models on synthetic input, outside the
+    // audio chain, and reports the time per model frame.
+    void drawBenchmark(ImVec4 red, ImVec4 green) {
+        if (!ImGui::TreeNode(("Benchmark##neural_nr_bench_" + name).c_str())) { return; }
+        std::string id = "##neural_nr_bench_" + name;
+        bool busy = bench.isRunning();
+        if (busy) { style::beginDisabled(); }
+
+        // Model selection: index 0 = all models.
+        std::string modelLabel = (benchModel == 0 || benchModel > (int)models.size()) ? "All models" : models[benchModel - 1].name;
+        ImGui::LeftLabel("Model");
+        ImGui::FillWidth();
+        if (ImGui::BeginCombo((id + "_model").c_str(), modelLabel.c_str())) {
+            if (ImGui::Selectable("All models", benchModel == 0)) { benchModel = 0; }
+            for (int i = 0; i < (int)models.size(); i++) {
+                if (ImGui::Selectable(models[i].name.c_str(), benchModel == i + 1)) { benchModel = i + 1; }
+            }
+            ImGui::EndCombo();
+        }
+
+        const char* inputs[] = { "White noise", "Silence" };
+        ImGui::LeftLabel("Input");
+        ImGui::FillWidth();
+        ImGui::Combo((id + "_input").c_str(), &benchInput, inputs, 2);
+
+        const char* lengths[] = { "500 frames (5 s)", "1000 frames (10 s)", "3000 frames (30 s)" };
+        const int lengthFrames[] = { 500, 1000, 3000 };
+        ImGui::LeftLabel("Length");
+        ImGui::FillWidth();
+        ImGui::Combo((id + "_len").c_str(), &benchLength, lengths, 3);
+
+        ImGui::Checkbox(("Paced (real time, one frame per hop)" + id + "_paced").c_str(), &benchPaced);
+
+        bool canRun = neural_nr::OrtRuntime::get().isLoaded() && !models.empty();
+        if (!canRun) { style::beginDisabled(); }
+        if (ImGui::ActionButton(("Run benchmark" + id + "_run").c_str())) {
+            neural_nr::BenchConfig cfg;
+            if (benchModel == 0 || benchModel > (int)models.size()) { cfg.models = models; }
+            else { cfg.models.push_back(models[benchModel - 1]); }
+            cfg.noiseInput = (benchInput == 0);
+            cfg.paced = benchPaced;
+            cfg.frames = lengthFrames[std::clamp(benchLength, 0, 2)];
+            bench.start(cfg);
+        }
+        if (!canRun) { style::endDisabled(); }
+        if (busy) { style::endDisabled(); }
+
+        if (busy && ImGui::ActionButton(("Stop" + id + "_stop").c_str())) { bench.stop(); }
+
+        std::string report;
+        for (auto& r : bench.results()) {
+            ImGui::Separator();
+            bool err = (r.state == "error");
+            ImGui::PushStyleColor(ImGuiCol_Text, err ? red : (r.state == "done" ? green : ImGui::GetStyleColorVec4(ImGuiCol_Text)));
+            ImGui::TextWrapped("%s: %s", r.name.c_str(), r.state.c_str());
+            ImGui::PopStyleColor();
+            if (err) {
+                ImGui::PushStyleColor(ImGuiCol_Text, red);
+                ImGui::TextWrapped("%s", r.error.c_str());
+                ImGui::PopStyleColor();
+            }
+            char line[512];
+            std::snprintf(line, sizeof(line),
+                          "%s [%s]: load %.0f ms, F=%lld, state=%lld, %d/%d frames, frame avg %.0f / p50 %.0f / p99 %.0f / max %.0f us, "
+                          "RT avg %.1f %% / max %.1f %% of %.1f ms, late %d%s%s",
+                          r.name.c_str(), r.state.c_str(), r.loadMs, (long long)r.freqBins, (long long)r.stateSize, r.framesDone,
+                          r.framesTotal, r.avgUs, r.p50Us, r.p99Us, r.maxUs, r.rtAvgPct, r.rtMaxPct, r.periodMs, r.lateFrames,
+                          err ? ", error: " : "", err ? r.error.c_str() : "");
+            report += std::string(line) + "\n";
+            if (r.state == "queued" || r.state == "loading" || err) { continue; }
+
+            ImGui::Text("Load: %.0f ms   F=%lld  state=%lld", r.loadMs, (long long)r.freqBins, (long long)r.stateSize);
+            ImGui::Text("Frames: %d / %d", r.framesDone, r.framesTotal);
+            ImGui::Text("Frame: avg %.0f us, p50 %.0f, p99 %.0f, max %.0f", r.avgUs, r.p50Us, r.p99Us, r.maxUs);
+            ImGui::PushStyleColor(ImGuiCol_Text, r.rtMaxPct < 100.0 ? green : red);
+            ImGui::Text("Real time: avg %.1f %%, max %.1f %% (hop %.1f ms)", r.rtAvgPct, r.rtMaxPct, r.periodMs);
+            ImGui::PopStyleColor();
+            ImGui::Text("Late frames (> hop): %d", r.lateFrames);
+            if (ImGui::TreeNode((r.name + "##io" + id).c_str())) {
+                ImGui::TextWrapped("%s", r.io.c_str());
+                ImGui::TreePop();
+            }
+        }
+        if (!report.empty() && ImGui::Button(("Copy results" + id + "_copy").c_str())) {
+            std::string header = neural_nr::OrtRuntime::get().status() + "\ninput=" + (benchInput == 0 ? "noise" : "silence")
+                                 + " paced=" + (benchPaced ? "yes" : "no") + "\n";
+            ImGui::SetClipboardText((header + report).c_str());
+        }
+        ImGui::TreePop();
     }
 
     void drawRadio(const std::string& radio, RadioState& st, ImVec4 red, ImVec4 yellow, ImVec4 green) {
@@ -408,6 +516,12 @@ private:
     std::map<std::string, std::unique_ptr<RadioState>> radios;
 
     double sinceWatchdog = 0;
+
+    neural_nr::Benchmark bench;
+    int benchModel = 0;      // 0 = all models, otherwise index + 1
+    int benchInput = 0;      // 0 = white noise, 1 = silence
+    int benchLength = 1;     // index into the length combo
+    bool benchPaced = true;
 
     EventHandler<std::string> instanceCreatedHandler;
     EventHandler<std::string> instanceDeleteHandler;
