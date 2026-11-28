@@ -12,6 +12,14 @@ set(_limesuite_cmake_args
     -DENABLE_LIME_UTIL=OFF
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
 
+# LimeSuite defaults to ENABLE_SIMD_FLAGS=native on GCC/Clang, i.e. it builds
+# with -march=native for the CPU of the build machine. Binaries made on a CI
+# runner (AVX-512 etc.) then die with SIGILL on other CPUs as soon as the
+# LimeSDR source initialises. Use the compiler's portable baseline instead.
+if (NOT MSVC)
+    list(APPEND _limesuite_cmake_args -DENABLE_SIMD_FLAGS=none)
+endif ()
+
 # FTDI's FTD3XX SuperSpeed SDK ships x86/x64 binaries only — no ARM64 build of
 # FTD3XX.lib exists, and LimeSuite's CMakeLists has no ARM64 branch in its
 # FTD3XX_LIB_DIR selection (it falls into the x64 path on any 64-bit target,
