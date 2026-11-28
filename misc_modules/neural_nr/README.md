@@ -34,10 +34,25 @@ radio AF (stereo, sink rate, e.g. 48 kHz)
 
 ## Overload protection
 
-If the device cannot run the model in real time, NR switches itself to bypass (with a
-crossfade) and the panel shows a red message. Triggers: average frame time above 95 % of
-the 10 ms hop for 1.5 s, or 3 audio underruns within 3 s. Re-enable NR (or pick another
-model) to try again.
+If the NR thread stalls for more than one audio block, NR resyncs by itself: it crossfades to
+the dry path, resets and fades back in (you briefly hear the unprocessed signal). If the
+device really cannot run the model in real time, NR switches itself to bypass and the panel
+shows a red message. Triggers: average frame time above 95 % of the 10 ms hop for 1.5 s (the
+first 20 frames after a reset are not counted), or 3 resyncs within 20 s. Re-enable NR (or pick
+another model) to try again.
+
+## CPU scheduling on Android
+
+Android's energy-aware scheduler likes to keep a thread that works in short bursts on an
+efficiency core at ~80 % load, which leaves no headroom even on fast tablets. The NR worker
+(and the benchmark) therefore:
+
+- runs with audio priority (nice −16),
+- uses an ADPF performance hint session on Android 13+ (per-frame deadline 6 ms),
+- with **Run NR on fast CPU cores** (default on), is pinned to the fastest CPU cluster
+  (cores with at least 75 % of the highest maximum clock).
+
+*Diagnostics* shows the applied settings and the CPU the thread last ran on.
 
 ## Default model
 
