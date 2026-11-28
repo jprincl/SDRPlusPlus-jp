@@ -9,6 +9,8 @@
 // Only the ORT C API is used (function table obtained via OrtGetApiBase).
 
 #include "onnxruntime_c_api.h"
+#include <algorithm>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -82,11 +84,24 @@ namespace neural_nr {
             for (auto& d : extraDirs) {
                 if (!d.empty()) { candidates.push_back(d + "/" + libName); }
             }
+#if !defined(_WIN32) && !defined(__ANDROID__)
+            // A copy shipped with SDR++ itself: next to this module
+            // (lib/sdrpp-jp/plugins) or one level up (lib/sdrpp-jp).
+            std::string modDir = moduleDir();
+            if (!modDir.empty()) {
+                candidates.push_back(modDir + "/" + libName);
+                candidates.push_back(modDir + "/../" + libName);
+            }
+#endif
             // Plain name last: on Android this resolves to the APK's native
             // library dir (lib/<abi>/libonnxruntime.so packaged from the AAR).
             candidates.push_back(libName);
 #if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
+            // Distribution packages (e.g. Ubuntu libonnxruntime1.23) install only
+            // a versioned file such as libonnxruntime.so.1.23; the plain name
+            // comes with the -dev package. Search the usual library folders.
             candidates.push_back("libonnxruntime.so.1");
+            for (auto& f : findVersionedLibs()) { candidates.push_back(f); }
 #endif
 
             typedef const OrtApiBase*(ORT_API_CALL * GetApiBaseFn)(void);
@@ -132,8 +147,49 @@ namespace neural_nr {
                 api = nullptr;
                 return false;
             }
+            // No usage telemetry from ONNX Runtime (no-op where it has none).
+            std::string terr;
+            if (!check(api->DisableTelemetryEvents(env), terr)) {
+                // Not fatal; keep going.
+            }
             return true;
         }
+
+#if !defined(_WIN32) && !defined(__ANDROID__)
+        // Folder containing this module's shared library (neural_nr.so).
+        static std::string moduleDir() {
+            Dl_info info;
+            if (dladdr((void*)&OrtRuntime::get, &info) == 0 || !info.dli_fname) { return std::string(); }
+            std::string p = info.dli_fname;
+            size_t s = p.find_last_of('/');
+            return (s == std::string::npos) ? std::string() : p.substr(0, s);
+        }
+#endif
+
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
+        // libonnxruntime.so.<version> files in the standard library folders,
+        // newest (lexicographically highest) first.
+        static std::vector<std::string> findVersionedLibs() {
+            namespace fs = std::filesystem;
+            std::vector<std::string> found;
+            const char* dirs[] = { "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib/arm-linux-gnueabihf",
+                                   "/usr/local/lib", "/usr/lib64", "/usr/lib" };
+            for (const char* d : dirs) {
+                std::error_code ec;
+                fs::directory_iterator it(d, ec);
+                if (ec) { continue; }
+                std::vector<std::string> here;
+                for (; it != fs::directory_iterator(); it.increment(ec)) {
+                    if (ec) { break; }
+                    std::string n = it->path().filename().string();
+                    if (n.rfind("libonnxruntime.so.", 0) == 0) { here.push_back(it->path().string()); }
+                }
+                std::sort(here.rbegin(), here.rend());
+                found.insert(found.end(), here.begin(), here.end());
+            }
+            return found;
+        }
+#endif
 
         static void* openAndResolve(const std::string& path, std::string& err) {
 #ifdef _WIN32

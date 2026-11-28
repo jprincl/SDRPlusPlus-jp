@@ -1,70 +1,15 @@
 #pragma once
-// Small self-contained DSP helpers for neural_nr: lock-free SPSC ring,
-// windowed-sinc fractional resampler with a known (centred) delay, streaming
-// STFT matching librosa/torch (Vorbis window, no normalisation) and a stereo
-// delay line.
+// Small self-contained DSP helpers for neural_nr: windowed-sinc fractional
+// resampler with a known (centred) delay, streaming STFT matching
+// librosa/torch (Vorbis window, no normalisation) and a stereo delay line.
 
 #include <dsp/types.h>
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <vector>
 
 namespace neural_nr {
-
-    // ---------------------------------------------------------------------
-    // Single-producer / single-consumer ring buffer. Wait-free on both sides.
-    // ---------------------------------------------------------------------
-    template <class T>
-    class SpscRing {
-    public:
-        void init(size_t minCapacity) {
-            size_t cap = 1;
-            while (cap < minCapacity + 1) { cap <<= 1; }
-            buf.assign(cap, T());
-            mask = cap - 1;
-            head.store(0);
-            tail.store(0);
-        }
-
-        size_t capacity() const { return mask; }
-        size_t available() const { return head.load(std::memory_order_acquire) - tail.load(std::memory_order_relaxed); }
-        size_t space() const { return mask - (head.load(std::memory_order_relaxed) - tail.load(std::memory_order_acquire)); }
-
-        // Producer side. Returns the number of items written.
-        size_t write(const T* data, size_t n) {
-            size_t h = head.load(std::memory_order_relaxed);
-            size_t t = tail.load(std::memory_order_acquire);
-            size_t free = mask - (h - t);
-            n = std::min(n, free);
-            for (size_t i = 0; i < n; i++) { buf[(h + i) & mask] = data[i]; }
-            head.store(h + n, std::memory_order_release);
-            return n;
-        }
-
-        // Consumer side. Returns the number of items read. `data` may be null
-        // to discard.
-        size_t read(T* data, size_t n) {
-            size_t t = tail.load(std::memory_order_relaxed);
-            size_t h = head.load(std::memory_order_acquire);
-            n = std::min(n, h - t);
-            if (data) {
-                for (size_t i = 0; i < n; i++) { data[i] = buf[(t + i) & mask]; }
-            }
-            tail.store(t + n, std::memory_order_release);
-            return n;
-        }
-
-        // Consumer side: drop everything currently queued.
-        void drain() { tail.store(head.load(std::memory_order_acquire), std::memory_order_release); }
-
-    private:
-        std::vector<T> buf;
-        size_t mask = 0;
-        std::atomic<size_t> head { 0 };
-        std::atomic<size_t> tail { 0 };
-    };
 
     // ---------------------------------------------------------------------
     // Arbitrary-ratio windowed-sinc resampler (J. O. Smith style, Kaiser
