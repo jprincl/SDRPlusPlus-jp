@@ -1,3 +1,3 @@
 #pragma once
 
-#define VERSION_STR "1.8.1-beta"
+#define VERSION_STR "1.9.0-beta"
