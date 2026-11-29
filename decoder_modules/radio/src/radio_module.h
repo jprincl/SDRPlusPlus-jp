@@ -103,7 +103,7 @@ public:
 
         ctcss.init(NULL, 50000.0);
         resamp.init(NULL, 250000.0, 48000.0);
-        hpTaps = dsp::taps::highPass(300.0, 100.0, 48000.0);
+        hpTaps = makeHighPassTaps(highPassCutoff, 48000.0);
         hpf.init(NULL, hpTaps);
         deemp.init(NULL, 50e-6, 48000.0);
 
@@ -314,6 +314,13 @@ private:
             if (ImGui::Checkbox(("High Pass##_radio_hpf_" + _this->name).c_str(), &_this->highPass)) {
                 _this->setHighPass(_this->highPass);
             }
+            if (!_this->highPass && _this->enabled) { style::beginDisabled(); }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(menuWidth - ImGui::GetCursorPosX());
+            if (ImGui::SliderFloat(("##_radio_hpf_cutoff_" + _this->name).c_str(), &_this->highPassCutoff, _this->MIN_HPF_CUTOFF, _this->MAX_HPF_CUTOFF, "%.0f Hz")) {
+                _this->setHighPassCutoff(_this->highPassCutoff);
+            }
+            if (!_this->highPass && _this->enabled) { style::endDisabled(); }
         }
 
         // Demodulator specific menu
@@ -444,6 +451,7 @@ private:
         squelchLevel = MIN_SQUELCH;
         ctcssToneId = ctcssTones.valueId(dsp::noise_reduction::CTCSS_TONE_67Hz);
         highPass = false;
+        highPassCutoff = (selectedDemodID == RADIO_DEMOD_NFM) ? 300.0f : 100.0f;
 
         postProcEnabled = selectedDemod->getPostProcEnabled();
         FMIFNRAllowed = selectedDemod->getFMIFNRAllowed();
@@ -482,6 +490,10 @@ private:
         if (config.conf[name][selectedDemod->getName()].contains("highPass")) {
             highPass = config.conf[name][selectedDemod->getName()]["highPass"];
         }
+        if (config.conf[name][selectedDemod->getName()].contains("highPassCutoff")) {
+            highPassCutoff = config.conf[name][selectedDemod->getName()]["highPassCutoff"];
+        }
+        highPassCutoff = std::clamp<float>(highPassCutoff, MIN_HPF_CUTOFF, MAX_HPF_CUTOFF);
         if (config.conf[name][selectedDemod->getName()].contains("deempMode")) {
             if (!config.conf[name][selectedDemod->getName()]["deempMode"].is_string()) {
                 config.conf[name][selectedDemod->getName()]["deempMode"] = deempModes.key(deempId);
@@ -593,8 +605,7 @@ private:
         resamp.setOutSamplerate(audioSampleRate);
 
         // Configure the HPF sample rate
-        hpTaps = dsp::taps::highPass(300.0, 100.0, audioSampleRate);
-        hpf.setTaps(hpTaps);
+        updateHighPassTaps();
 
         // Configure deemphasis sample rate
         deemp.setSamplerate(audioSampleRate);
@@ -615,6 +626,33 @@ private:
         // Save config
         config.acquire();
         config.conf[name][selectedDemod->getName()]["highPass"] = enabled;
+        config.release(true);
+    }
+
+    // Build HPF taps for a given cutoff. Transition width is 100 Hz, narrowed to
+    // the cutoff itself below 100 Hz so the stop band never reaches 0 Hz.
+    static dsp::tap<float> makeHighPassTaps(double cutoff, double samplerate) {
+        double transWidth = std::min<double>(100.0, cutoff);
+        return dsp::taps::highPass(cutoff, transWidth, samplerate);
+    }
+
+    void updateHighPassTaps() {
+        dsp::tap<float> oldTaps = hpTaps;
+        hpTaps = makeHighPassTaps(highPassCutoff, audioSampleRate);
+        hpf.setTaps(hpTaps);
+        dsp::taps::free(oldTaps);
+    }
+
+    void setHighPassCutoff(float cutoff) {
+        highPassCutoff = std::clamp<float>(cutoff, MIN_HPF_CUTOFF, MAX_HPF_CUTOFF);
+        if (!selectedDemod) { return; }
+
+        // Only rebuild taps when the AF chain is in use (taps are rebuilt anyway on SR change)
+        if (postProcEnabled) { updateHighPassTaps(); }
+
+        // Save config
+        config.acquire();
+        config.conf[name][selectedDemod->getName()]["highPassCutoff"] = highPassCutoff;
         config.release(true);
     }
 
@@ -907,6 +945,7 @@ private:
 
     bool highPass = false;
     bool highPassAllowed = false;
+    float highPassCutoff = 300.0f;
 
     int deempId = 0;
     bool deempAllowed;
@@ -927,6 +966,8 @@ private:
     const double MAX_NB = 10.0;
     const double MIN_SQUELCH = -100.0;
     const double MAX_SQUELCH = 0.0;
+    const float MIN_HPF_CUTOFF = 50.0f;
+    const float MAX_HPF_CUTOFF = 400.0f;
 
     bool enabled = true;
 };
